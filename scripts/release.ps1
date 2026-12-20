@@ -1,5 +1,6 @@
 ﻿# Builds the signed PellKey installer and publishes it as a GitHub release.
-#   .\scripts\release.ps1 -Version 0.2.0 -Notes "Was ist neu"
+#   .\scripts\release.ps1 -Version 0.2.0
+# The release notes come from the section "## [0.2.0] - JJJJ-MM-TT" in CHANGELOG.md (or -Notes).
 # Needs: gh (signed in), your update key (default %USERPROFILE%\.tauri\pellkey.key + .pub).
 param(
   [Parameter(Mandatory)] [string] $Version,
@@ -22,6 +23,16 @@ if ($conf.plugins.updater.pubkey -ne $pub) { throw "Der öffentliche Schlüssel 
 $endpoint = $conf.plugins.updater.endpoints[0]
 if ($endpoint -notmatch 'github\.com/([^/]+/[^/]+)/releases' -or $endpoint -match '/OWNER/') { throw "Update-Adresse in tauri.conf.json ist nicht gesetzt: $endpoint" }
 $repo = $Matches[1]
+
+# 1b. Release notes: the version's section in CHANGELOG.md. The app shows the same text in its
+#     update dialog and in "Was ist neu", so a missing entry stops the release.
+if (-not $Notes) {
+  $changelog = Get-Content (Join-Path $root 'CHANGELOG.md') -Raw -Encoding utf8
+  $m = [regex]::Match($changelog, "(?ms)^## \[$([regex]::Escape($Version))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)")
+  $Notes = if ($m.Success) { $m.Groups[1].Value.Trim() } else { '' }
+  if (-not $Notes) { throw "CHANGELOG.md hat keinen Abschnitt `"## [$Version] - JJJJ-MM-TT`". Erst den Changelog pflegen." }
+}
+Write-Host "Release-Notizen für ${Version}:`n$Notes`n"
 
 # 2. Version: never go backwards (the app refuses older versions anyway). The same version is
 #    allowed once, for the first release of what is already in the files.
@@ -68,7 +79,10 @@ $latestPath = Join-Path (Split-Path $setup) 'latest.json'
 Write-Utf8 $latestPath ($latest | ConvertTo-Json -Depth 5)
 
 # 6. Publish.
-$ghArgs = @("v$Version", $setup, $latestPath, '--repo', $repo, '--title', "PellKey $Version", '--notes', $Notes)
+# Notes go through a file: PowerShell 5.1 mangles quotes and umlauts in arguments for native programs.
+$notesPath = Join-Path (Split-Path $setup) 'release-notes.md'
+Write-Utf8 $notesPath $Notes
+$ghArgs = @("v$Version", $setup, $latestPath, '--repo', $repo, '--title', "PellKey $Version", '--notes-file', $notesPath)
 if ($Draft) { $ghArgs += '--draft' }
 gh release create @ghArgs
 Write-Host "Veröffentlicht: https://github.com/$repo/releases/tag/v$Version"

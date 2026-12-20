@@ -188,6 +188,14 @@ body[data-screen=lock] #lock, body[data-screen=recover] #recover { display: bloc
 .modal.wide { width: min(600px, calc(100% - 32px)); }
 .modal h2 { font-size: 18px; margin-bottom: 14px; }
 .modal .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+/* Release notes (update dialog, "Was ist neu") */
+.notes { margin: 4px 0 10px; line-height: 1.55; }
+.notes h4 { font-size: 13px; font-weight: 600; color: var(--text-2, inherit); margin: 14px 0 6px; }
+.notes h4:first-child { margin-top: 0; }
+.notes ul { margin: 0; padding-left: 20px; }
+.notes li { margin: 3px 0; }
+.notes p { margin: 6px 0; }
+.notes code { font-family: var(--mono, monospace); font-size: .92em; }
 .choices { display: grid; gap: 6px; max-height: 240px; overflow: auto; margin-bottom: 14px; }
 .choice { display: flex; gap: 10px; align-items: center; padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); cursor: pointer; }
 .choice:hover { background: var(--hover); }

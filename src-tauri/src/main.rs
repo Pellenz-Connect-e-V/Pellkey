@@ -838,6 +838,14 @@ fn app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+/// CHANGELOG.md from the repository, built into the app so "Was ist neu" works offline.
+const CHANGELOG: &str = include_str!("../../CHANGELOG.md");
+
+#[tauri::command]
+fn changelog() -> &'static str {
+    CHANGELOG
+}
+
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle, pending: tauri::State<'_, PendingUpdate>) -> Result<serde_json::Value, String> {
     use tauri_plugin_updater::UpdaterExt;
@@ -941,6 +949,7 @@ fn main() {
             ssh_public,
             ssh_connect,
             app_version,
+            changelog,
             check_update,
             install_update
         ])
@@ -984,6 +993,16 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    /// The release script runs the tests after setting the new version: a release without its
+    /// changelog entry stops here.
+    #[test]
+    fn changelog_has_current_version() {
+        let head = format!("## [{}] - ", env!("CARGO_PKG_VERSION"));
+        let section = super::CHANGELOG.split("\n## [").find(|s| format!("## [{s}").starts_with(&head));
+        let section = section.unwrap_or_else(|| panic!("CHANGELOG.md braucht einen Abschnitt \"{head}JJJJ-MM-TT\""));
+        assert!(section.lines().any(|l| l.trim_start().starts_with("- ")), "Der Abschnitt in CHANGELOG.md ist leer.");
+    }
+
     #[test]
     fn name_from_file() {
         assert_eq!(super::name_from_file(r"C:\Users\x\.tauri\pellkey.key"), "pellkey");

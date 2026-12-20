@@ -1293,6 +1293,10 @@ function settingsBody() {
         <div class="setting-row"><div><b id="s-version">PellKey</b><p class="hint" id="s-update-state">${state.settings.lastUpdateCheck ? `Zuletzt gesucht am ${new Date(state.settings.lastUpdateCheck).toLocaleString('de-DE')}` : 'Noch nicht nach Updates gesucht.'}</p></div>
           <button type="button" class="sm" data-do="check-update">${icon('arrows-clockwise')}Jetzt suchen</button></div>
         ${check('autoUpdate', 'Täglich automatisch nach Updates suchen', 'Updates werden vor der Installation gegen die Signatur geprüft.')}
+        <h3>Änderungen</h3>
+        <div class="setting-row"><p>Was sich in dieser und in früheren Versionen geändert hat.</p>
+          <div class="row" style="gap:8px"><button type="button" class="sm" data-do="whats-new">Was ist neu</button>
+          <button type="button" class="sm" data-do="changelog">${icon('arrow-square-out')}Vollständiger Changelog</button></div></div>
       </section>
     </div></div>`;
 }
@@ -1326,6 +1330,8 @@ async function openSettings() {
             b.closest('.setting-row').querySelector('p').textContent = state.path ? 'Nur der geöffnete Tresor ist noch gemerkt.' : 'Liste geleert.';
             break;
           case 'password': close(null); changePassword(); break;
+          case 'whats-new': { close(null); const v = await invoke('app_version'); if (!(await showWhatsNew(v))) toast(`Für Version ${v} gibt es keine Notizen.`); break; }
+          case 'changelog': openChangelog(); break;
           case 'recovery': close(null); newRecoveryCode(); break;
           case 'check-update': {
             b.disabled = true;
@@ -1371,6 +1377,56 @@ async function newRecoveryCode() {
 // ---------------------------------------------------------------------------
 
 const UPD = { info: null, busy: false };
+const CHANGELOG_URL = 'https://github.com/Pellenz-Connect-e-V/Pellkey/blob/main/CHANGELOG.md';
+
+/** Release notes (a CHANGELOG.md section) as HTML. Everything is escaped first; only "### ",
+ *  "- ", **bold** and `code` become markup, so notes can never inject HTML. */
+function notesHtml(md) {
+  const inline = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<code>$1</code>');
+  let html = '', list = false;
+  const endList = () => { if (list) { html += '</ul>'; list = false; } };
+  for (const raw of String(md || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) { endList(); continue; }
+    if (line.startsWith('### ')) { endList(); html += `<h4>${inline(line.slice(4))}</h4>`; continue; }
+    if (line.startsWith('- ')) { if (!list) { html += '<ul>'; list = true; } html += `<li>${inline(line.slice(2))}</li>`; continue; }
+    if (list && /^\s/.test(raw)) { html = html.replace(/<\/li>$/, ` ${inline(line)}</li>`); continue; } // wrapped list item
+    endList(); html += `<p>${inline(line)}</p>`;
+  }
+  endList();
+  return `<div class="notes">${html}</div>`;
+}
+
+/** The section of the built-in CHANGELOG.md for one version, without its heading. */
+async function changelogFor(version) {
+  const md = await invoke('changelog').catch(() => '');
+  const parts = md.split(/\r?\n(?=## \[)/);
+  const sec = parts.find((p) => p.startsWith(`## [${version}]`));
+  return sec ? sec.split(/\r?\n/).slice(1).join('\n').trim() : '';
+}
+
+async function showWhatsNew(version) {
+  const notes = await changelogFor(version);
+  if (!notes) return false;
+  await modal({
+    title: `Was ist neu in PellKey ${version}`, ok: 'Schließen', cancel: null, wide: true,
+    body: `${notesHtml(notes)}<p class="hint"><a href="#" data-changelog>Vollständiger Changelog auf GitHub</a></p>`,
+    onOpen: (form) => { $('[data-changelog]', form).onclick = (e) => { e.preventDefault(); openChangelog(); }; },
+  });
+  return true;
+}
+
+function openChangelog() { T.opener.openUrl(CHANGELOG_URL).catch((err) => toast(errText(err), 'error')); }
+
+/** Once after an update: "Was ist neu". A fresh install (no settings yet) only remembers the version. */
+async function whatsNewAfterUpdate() {
+  const s = state.settings, v = await invoke('app_version');
+  const seen = s.lastSeenVersion;
+  if (seen === v) return;
+  const updated = seen ? seen !== v : Boolean(s.lastVault || (s.recent || []).length);
+  s.lastSeenVersion = v; persist();
+  if (updated) await showWhatsNew(v);
+}
 
 async function checkForUpdate() {
   try { UPD.info = await invoke('check_update'); } catch { UPD.info = null; return undefined; }
@@ -1390,8 +1446,8 @@ async function autoCheckUpdate() {
 $('#sb-update').onclick = async () => {
   const u = UPD.info; if (!u || UPD.busy) return;
   const ok = await modal({
-    title: `PellKey ${u.version} ist verfügbar`, ok: 'Installieren und neu starten',
-    body: `<p>Installiert: <b>${esc(u.current)}</b>, neu: <b>${esc(u.version)}</b></p>${u.notes ? `<p>${esc(u.notes).replace(/\n/g, '<br>')}</p>` : ''}
+    title: `PellKey ${u.version} ist verfügbar`, ok: 'Installieren und neu starten', wide: true,
+    body: `<p>Installiert: <b>${esc(u.current)}</b>, neu: <b>${esc(u.version)}</b></p>${u.notes ? notesHtml(u.notes) : ''}
       <p class="hint">Die Datei wird vor der Installation gegen die Signatur geprüft. Der Tresor wird dabei gesperrt.</p>`,
   });
   if (!ok) return;
@@ -1418,5 +1474,6 @@ $('#sb-update').onclick = async () => {
   renderRecent();
   const last = state.settings.lastVault;
   if (last && pref('openLastVault') && (await invoke('vault_probe', { path: last })) === 'vault') openVault(last);
+  whatsNewAfterUpdate();
   setTimeout(autoCheckUpdate, 4000);
 })();
