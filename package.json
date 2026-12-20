@@ -1,0 +1,16 @@
+{
+  "name": "pellkey",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Schlüssel- und Zertifikatsverwaltung mit Master-Passwort",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "icons": "node build-icons.mjs && tauri icon icon.svg"
+  },
+  "devDependencies": {
+    "@phosphor-icons/core": "^2.1.1",
+    "@tauri-apps/cli": "^2.13.1"
+  },
+  "license": "MIT"
+}

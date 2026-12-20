@@ -1,0 +1,962 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod pgp;
+mod msign;
+mod ssh;
+mod vault;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tauri::{Emitter, Manager};
+use vault::Vault;
+use sequoia_openpgp as openpgp;
+use zeroize::Zeroizing;
+
+// ---------------------------------------------------------------------------
+// State: at most one unlocked vault. Locking drops it, which wipes the key.
+// ---------------------------------------------------------------------------
+
+struct VaultState {
+    vault: Mutex<Option<Vault>>,
+    started: Instant,
+    /// Seconds since `started` of the last user activity.
+    last_use: AtomicU64,
+    /// Auto-lock after this many seconds of inactivity; 0 = never.
+    autolock: AtomicU64,
+}
+
+impl VaultState {
+    fn touch(&self) {
+        self.last_use.store(self.started.elapsed().as_secs(), Ordering::Relaxed);
+    }
+    fn with<T>(&self, f: impl FnOnce(&mut Vault) -> Result<T, String>) -> Result<T, String> {
+        self.touch();
+        let mut g = self.vault.lock().unwrap();
+        let v = g.as_mut().ok_or("Der Tresor ist gesperrt.")?;
+        f(v)
+    }
+}
+
+fn data_dir() -> Option<PathBuf> {
+    let (dir, old) = if cfg!(debug_assertions) {
+        let base = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        (base.join("PellKey-data"), base.join("KeyMark-data"))
+    } else {
+        let base = PathBuf::from(std::env::var_os("APPDATA")?);
+        (base.join("PellKey"), base.join("KeyMark"))
+    };
+    fs::create_dir_all(&dir).ok()?;
+    // The app was called KeyMark before: take its settings along once. Only the file is
+    // copied, the old folder may still be in use by a WebView.
+    let (new_settings, old_settings) = (dir.join("settings.json"), old.join("settings.json"));
+    if !new_settings.exists() && old_settings.is_file() {
+        let _ = fs::copy(&old_settings, &new_settings);
+    }
+    Some(dir)
+}
+
+/// Argon2 takes about half a second: run it off the async workers.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Settings (not secret: recent vault folders, auto-lock, theme)
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn get_settings() -> serde_json::Value {
+    data_dir()
+        .and_then(|d| fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::json!({}))
+}
+
+#[tauri::command]
+async fn set_settings(settings: serde_json::Value, state: tauri::State<'_, VaultState>) -> Result<(), String> {
+    if let Some(m) = settings.get("autoLockMinutes").and_then(|v| v.as_u64()) {
+        state.autolock.store(m * 60, Ordering::Relaxed);
+    }
+    let d = data_dir().ok_or("Einstellungsordner ist nicht beschreibbar")?;
+    let s = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    fs::write(d.join("settings.json"), s).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Vault
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn vault_probe(path: String) -> vault::Probe {
+    vault::probe(&PathBuf::from(path))
+}
+
+#[tauri::command]
+async fn vault_status(state: tauri::State<'_, VaultState>) -> Result<Option<String>, String> {
+    Ok(state.vault.lock().unwrap().as_ref().map(|v| v.dir().display().to_string()))
+}
+
+/// Creates a vault and returns the recovery code (shown once, never stored).
+#[tauri::command]
+async fn vault_create(app: tauri::AppHandle, path: String, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
+    let (v, code) = blocking(move || Vault::create(&PathBuf::from(path), &password)).await?;
+    let st = app.state::<VaultState>();
+    *st.vault.lock().unwrap() = Some(v);
+    st.touch();
+    Ok(code.to_string())
+}
+
+#[tauri::command]
+async fn vault_unlock(app: tauri::AppHandle, path: String, password: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
+    let v = blocking(move || Vault::unlock(&PathBuf::from(path), &password)).await?;
+    let st = app.state::<VaultState>();
+    *st.vault.lock().unwrap() = Some(v);
+    st.touch();
+    Ok(())
+}
+
+#[tauri::command]
+async fn vault_recover(app: tauri::AppHandle, path: String, code: String, password: String) -> Result<(), String> {
+    let (code, password) = (Zeroizing::new(code), Zeroizing::new(password));
+    let v = blocking(move || Vault::recover(&PathBuf::from(path), &code, &password)).await?;
+    let st = app.state::<VaultState>();
+    *st.vault.lock().unwrap() = Some(v);
+    st.touch();
+    Ok(())
+}
+
+#[tauri::command]
+async fn vault_change_password(app: tauri::AppHandle, old: String, new: String) -> Result<(), String> {
+    let (old, new) = (Zeroizing::new(old), Zeroizing::new(new));
+    blocking(move || app.state::<VaultState>().with(|v| v.change_password(&old, &new))).await
+}
+
+#[tauri::command]
+async fn vault_new_recovery_code(app: tauri::AppHandle, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
+    blocking(move || app.state::<VaultState>().with(|v| v.new_recovery_code(&password).map(|c| c.to_string()))).await
+}
+
+#[tauri::command]
+async fn vault_lock(state: tauri::State<'_, VaultState>) -> Result<(), String> {
+    lock_vault(&state);
+    Ok(())
+}
+
+/// Called by the UI on user activity, so reading counts as use for the auto-lock.
+#[tauri::command]
+async fn vault_touch(state: tauri::State<'_, VaultState>) -> Result<(), String> {
+    state.touch();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Items
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn items_list(state: tauri::State<'_, VaultState>) -> Result<vault::Index, String> {
+    state.with(|v| Ok(v.index().clone()))
+}
+
+#[tauri::command]
+async fn item_get(id: String, state: tauri::State<'_, VaultState>) -> Result<serde_json::Value, String> {
+    state.with(|v| v.get(&id))
+}
+
+#[tauri::command]
+async fn item_put(
+    id: Option<String>,
+    kind: String,
+    name: String,
+    tags: Vec<String>,
+    data: serde_json::Value,
+    state: tauri::State<'_, VaultState>,
+) -> Result<vault::ItemMeta, String> {
+    state.with(|v| v.put(id.as_deref(), &kind, &name, tags, &data))
+}
+
+#[tauri::command]
+async fn item_delete(id: String, state: tauri::State<'_, VaultState>) -> Result<(), String> {
+    state.with(|v| v.delete(&id))
+}
+
+// ---------------------------------------------------------------------------
+// Folders
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+async fn folder_create(name: String, state: tauri::State<'_, VaultState>) -> Result<String, String> {
+    state.with(|v| v.folder_create(&name))
+}
+
+#[tauri::command]
+async fn folder_rename(old: String, new: String, state: tauri::State<'_, VaultState>) -> Result<String, String> {
+    state.with(|v| v.folder_rename(&old, &new))
+}
+
+#[tauri::command]
+async fn folder_delete(name: String, state: tauri::State<'_, VaultState>) -> Result<(), String> {
+    state.with(|v| v.folder_delete(&name))
+}
+
+#[tauri::command]
+async fn item_move(id: String, folder: Option<String>, state: tauri::State<'_, VaultState>) -> Result<vault::ItemMeta, String> {
+    state.with(|v| v.item_move(&id, folder.as_deref()))
+}
+
+// ---------------------------------------------------------------------------
+// OpenPGP
+// ---------------------------------------------------------------------------
+
+const PGP: &str = "pgp";
+
+fn fpr_tag(cert: &openpgp::Cert) -> String { format!("fpr:{}", cert.fingerprint().to_hex()) }
+
+fn pgp_cert(v: &Vault, id: &str) -> Result<openpgp::Cert, String> {
+    let data = v.get(id)?;
+    pgp::parse_one(data["cert"].as_str().ok_or("Eintrag enthält keinen OpenPGP-Schlüssel")?)
+}
+
+/// All OpenPGP keys in the vault (for decrypting and verifying).
+fn pgp_all(v: &Vault) -> Result<Vec<openpgp::Cert>, String> {
+    let ids: Vec<String> = v.list().iter().filter(|m| m.kind == PGP).map(|m| m.id.clone()).collect();
+    ids.iter().map(|id| pgp_cert(v, id)).collect()
+}
+
+/// Saves a key; a key with the same fingerprint is merged into its existing entry.
+fn pgp_store(v: &mut Vault, cert: openpgp::Cert, revocation: Option<String>) -> Result<vault::ItemMeta, String> {
+    let tag = fpr_tag(&cert);
+    let existing = v.list().iter().find(|m| m.kind == PGP && m.tags.contains(&tag)).map(|m| m.id.clone());
+    let (cert, revocation) = match &existing {
+        Some(id) => {
+            let old = v.get(id)?;
+            let merged = pgp::merge(pgp::parse_one(old["cert"].as_str().unwrap_or_default())?, cert)?;
+            (merged, revocation.or_else(|| old["revocation"].as_str().map(String::from)))
+        }
+        None => (cert, revocation),
+    };
+    let data = serde_json::json!({ "cert": pgp::armored_tsk(&cert)?, "revocation": revocation });
+    // Tags live in the (encrypted) index so the list can show them without opening every item.
+    let mut tags = vec![tag];
+    if cert.is_tsk() { tags.push("secret".into()); }
+    v.put(existing.as_deref(), PGP, &pgp::display_name(&cert), tags, &data)
+}
+
+#[tauri::command]
+async fn pgp_generate(app: tauri::AppHandle, name: String, email: String, suite: String, years: u32) -> Result<vault::ItemMeta, String> {
+    // RSA 4096 can take a few seconds.
+    blocking(move || {
+        let (cert, rev) = pgp::generate(&name, &email, &suite, years)?;
+        app.state::<VaultState>().with(|v| pgp_store(v, cert, Some(rev)))
+    })
+    .await
+}
+
+/// Imports keys from pasted text or a file. A passphrase-protected secret key fails with
+/// "NEEDS_PASSPHRASE:<name>" until the passphrase is given.
+#[tauri::command]
+async fn pgp_import(app: tauri::AppHandle, text: Option<String>, path: Option<String>, passphrase: Option<String>) -> Result<Vec<vault::ItemMeta>, String> {
+    let passphrase = passphrase.map(Zeroizing::new);
+    blocking(move || {
+        let data = match (text, path) {
+            (Some(t), _) => t.into_bytes(),
+            (None, Some(p)) => fs::read(&p).map_err(|e| format!("{p}: {e}"))?,
+            _ => return Err("Nichts zum Importieren".into()),
+        };
+        let mut certs = Vec::new();
+        for c in pgp::parse_many(&data)? {
+            certs.push(if pgp::needs_passphrase(&c) {
+                match &passphrase {
+                    Some(pw) => pgp::unlock_secrets(c, pw)?,
+                    None => return Err(format!("NEEDS_PASSPHRASE:{}", pgp::display_name(&c))),
+                }
+            } else {
+                c
+            });
+        }
+        app.state::<VaultState>().with(|v| certs.into_iter().map(|c| pgp_store(v, c, None)).collect())
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+struct PgpDetails {
+    #[serde(flatten)]
+    info: pgp::CertInfo,
+    has_revocation: bool,
+}
+
+#[tauri::command]
+async fn pgp_info(id: String, state: tauri::State<'_, VaultState>) -> Result<PgpDetails, String> {
+    state.with(|v| {
+        let data = v.get(&id)?;
+        let cert = pgp::parse_one(data["cert"].as_str().unwrap_or_default())?;
+        Ok(PgpDetails { info: pgp::info(&cert), has_revocation: data["revocation"].is_string() })
+    })
+}
+
+#[tauri::command]
+async fn pgp_export_public(id: String, state: tauri::State<'_, VaultState>) -> Result<String, String> {
+    state.with(|v| pgp::armored_public(&pgp_cert(v, &id)?))
+}
+
+#[tauri::command]
+async fn pgp_export_secret(id: String, passphrase: String, state: tauri::State<'_, VaultState>) -> Result<String, String> {
+    let passphrase = Zeroizing::new(passphrase);
+    state.with(|v| pgp::export_secret(&pgp_cert(v, &id)?, &passphrase))
+}
+
+#[tauri::command]
+async fn pgp_revocation(id: String, state: tauri::State<'_, VaultState>) -> Result<String, String> {
+    state.with(|v| v.get(&id)?["revocation"].as_str().map(String::from).ok_or("Für diesen Schlüssel liegt kein Widerrufszertifikat vor.".into()))
+}
+
+/// Writes an export chosen with the save dialog.
+#[tauri::command]
+async fn write_text_file(path: String, text: String) -> Result<(), String> {
+    fs::write(&path, text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// `name.ext` -> `name (2).ext` ... so nothing is ever overwritten.
+fn unique_path(p: PathBuf) -> PathBuf {
+    if !p.exists() { return p; }
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !c.exists()).unwrap()
+}
+
+fn open_in(path: &str) -> Result<std::io::BufReader<fs::File>, String> {
+    fs::File::open(path).map(std::io::BufReader::new).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Runs `f` writing to a fresh output file; removes the half-written file on error.
+fn write_out(out: &PathBuf, f: impl FnOnce(&mut std::io::BufWriter<fs::File>) -> Result<(), String>) -> Result<(), String> {
+    let file = fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut w = std::io::BufWriter::new(file);
+    let r = f(&mut w).and_then(|_| std::io::Write::flush(&mut w).map_err(|e| e.to_string()));
+    if r.is_err() { drop(w); let _ = fs::remove_file(out); }
+    r
+}
+
+#[tauri::command]
+async fn pgp_encrypt_file(app: tauri::AppHandle, path: String, recipients: Vec<String>, armor: bool) -> Result<String, String> {
+    blocking(move || {
+        let certs = app.state::<VaultState>().with(|v| recipients.iter().map(|id| pgp_cert(v, id)).collect::<Result<Vec<_>, _>>())?;
+        let out = unique_path(PathBuf::from(format!("{path}.{}", if armor { "asc" } else { "gpg" })));
+        write_out(&out, |w| pgp::encrypt(open_in(&path)?, w, &certs, armor))?;
+        Ok(out.display().to_string())
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+struct Decrypted {
+    out: String,
+    #[serde(flatten)]
+    result: pgp::DecryptResult,
+}
+
+#[tauri::command]
+async fn pgp_decrypt_file(app: tauri::AppHandle, path: String) -> Result<Decrypted, String> {
+    blocking(move || {
+        let certs = app.state::<VaultState>().with(|v| pgp_all(v))?;
+        let p = PathBuf::from(&path);
+        let known = matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(), Some("gpg" | "pgp" | "asc"));
+        let out = unique_path(if known { p.with_extension("") } else { PathBuf::from(format!("{path}.entschluesselt")) });
+        let mut result = None;
+        write_out(&out, |w| { result = Some(pgp::decrypt(open_in(&path)?, w, &certs)?); Ok(()) })?;
+        Ok(Decrypted { out: out.display().to_string(), result: result.unwrap() })
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pgp_sign_file(app: tauri::AppHandle, path: String, signer: String, armor: bool) -> Result<String, String> {
+    blocking(move || {
+        let cert = app.state::<VaultState>().with(|v| pgp_cert(v, &signer))?;
+        let out = unique_path(PathBuf::from(format!("{path}.{}", if armor { "asc" } else { "sig" })));
+        write_out(&out, |w| pgp::sign_detached(open_in(&path)?, w, &cert, armor))?;
+        Ok(out.display().to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pgp_encrypt_text(app: tauri::AppHandle, text: String, recipients: Vec<String>, signer: Option<String>) -> Result<String, String> {
+    blocking(move || {
+        let (certs, signer) = app.state::<VaultState>().with(|v| {
+            let certs = recipients.iter().map(|id| pgp_cert(v, id)).collect::<Result<Vec<_>, _>>()?;
+            let signer = signer.as_deref().map(|id| pgp_cert(v, id)).transpose()?;
+            Ok((certs, signer))
+        })?;
+        pgp::encrypt_text(&text, &certs, signer.as_ref())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pgp_sign_text(app: tauri::AppHandle, text: String, signer: String) -> Result<String, String> {
+    blocking(move || {
+        let cert = app.state::<VaultState>().with(|v| pgp_cert(v, &signer))?;
+        pgp::sign_text(&text, &cert)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn pgp_read_text(app: tauri::AppHandle, text: String) -> Result<pgp::TextResult, String> {
+    blocking(move || {
+        let certs = app.state::<VaultState>().with(|v| pgp_all(v))?;
+        pgp::read_text(&text, &certs)
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+struct Verified {
+    data: String,
+    signature: String,
+    results: Vec<pgp::SigResult>,
+}
+
+/// `path` may be the signature (`x.sig` / `x.asc`, data `x`) or the data file
+/// (signature found next to it).
+#[tauri::command]
+async fn pgp_verify_file(app: tauri::AppHandle, path: String) -> Result<Verified, String> {
+    blocking(move || {
+        let p = PathBuf::from(&path);
+        let is_sig = matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(), Some("sig" | "asc" | "minisig"));
+        let (data, sig) = if is_sig && p.with_extension("").is_file() {
+            (p.with_extension(""), p.clone())
+        } else {
+            let sig = ["sig", "asc", "minisig"].iter().map(|e| PathBuf::from(format!("{path}.{e}"))).find(|s| s.is_file())
+                .ok_or("Keine Signaturdatei gefunden. Erwartet wird die Datei mit .sig, .asc oder .minisig daneben.")?;
+            (p.clone(), sig)
+        };
+        let sig_bytes = fs::read(&sig).map_err(|e| e.to_string())?;
+        // minisign and Tauri updater signatures are text; everything else is OpenPGP.
+        if let Some(ms) = std::str::from_utf8(&sig_bytes).ok().and_then(|t| msign::parse_signature(t).ok()) {
+            let result = app.state::<VaultState>().with(|v| ms_verify(v, &ms, &data))?;
+            return Ok(Verified { data: data.display().to_string(), signature: sig.display().to_string(), results: vec![result] });
+        }
+        let certs = app.state::<VaultState>().with(|v| pgp_all(v))?;
+        let results = pgp::verify_detached(open_in(&data.display().to_string())?, &sig_bytes, &certs)?;
+        Ok(Verified { data: data.display().to_string(), signature: sig.display().to_string(), results })
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// minisign (also the Tauri updater keys of PellKey and GitMark)
+// ---------------------------------------------------------------------------
+
+const MINISIGN: &str = "minisign";
+
+fn ms_tag(id: &str) -> String { format!("fpr:{id}") }
+
+fn ms_secret(v: &Vault, id: &str) -> Result<minisign::SecretKey, String> {
+    let data = v.get(id)?;
+    msign::secret_from_vault(data["secret"].as_str().ok_or("Zu diesem Schlüssel gibt es nur den öffentlichen Teil.")?)
+}
+
+fn ms_public(v: &Vault, id: &str) -> Result<minisign::PublicKey, String> {
+    msign::public_from_vault(v.get(id)?["public"].as_str().ok_or("Eintrag enthält keinen minisign-Schlüssel")?)
+}
+
+/// Stores a key; a secret key upgrades an existing public-only entry with the same ID.
+fn ms_store(v: &mut Vault, pk: &minisign::PublicKey, sk: Option<&minisign::SecretKey>, name: &str) -> Result<vault::ItemMeta, String> {
+    let keyid = msign::key_id(pk.keynum());
+    let tag = ms_tag(&keyid);
+    let existing = v.list().iter().find(|m| m.kind == MINISIGN && m.tags.contains(&tag)).cloned();
+    if let Some(m) = &existing {
+        if sk.is_none() || m.tags.iter().any(|t| t == "secret") {
+            return Err(format!("Dieser Schlüssel liegt schon im Tresor: {}", m.name));
+        }
+    }
+    let name = match (name.trim(), &existing) {
+        ("", Some(m)) => m.name.clone(),
+        ("", None) => format!("minisign {keyid}"),
+        (n, _) => n.to_string(),
+    };
+    let mut data = serde_json::json!({ "public": msign::public_box(pk, &format!("minisign public key {keyid}"))? });
+    let mut tags = vec![tag];
+    if let Some(sk) = sk {
+        data["secret"] = serde_json::Value::String(msign::secret_to_vault(sk)?.to_string());
+        tags.push("secret".into());
+    }
+    v.put(existing.as_ref().map(|m| m.id.as_str()), MINISIGN, &name, tags, &data)
+}
+
+fn ms_verify(v: &Vault, sig: &minisign::SignatureBox, data: &PathBuf) -> Result<pgp::SigResult, String> {
+    let keyid = msign::signature_key_id(sig);
+    let tag = ms_tag(&keyid);
+    let created = sig.trusted_comment().ok().and_then(|c| {
+        c.split('\t').find_map(|p| p.strip_prefix("timestamp:")).and_then(|t| t.trim().parse().ok())
+    });
+    let Some(meta) = v.list().iter().find(|m| m.kind == MINISIGN && m.tags.contains(&tag)).cloned() else {
+        return Ok(pgp::SigResult { good: false, signer: None, fingerprint: Some(format!("minisign {keyid}")), created, problem: Some("Der Schlüssel dieser Signatur ist nicht im Tresor. Importiere seinen öffentlichen Schlüssel.".into()) });
+    };
+    let pk = ms_public(v, &meta.id)?;
+    let r = msign::verify(&pk, sig, open_in(&data.display().to_string())?);
+    Ok(pgp::SigResult { good: r.is_ok(), signer: Some(meta.name), fingerprint: Some(format!("minisign {keyid}")), created, problem: r.err() })
+}
+
+#[tauri::command]
+async fn ms_generate(app: tauri::AppHandle, name: String) -> Result<vault::ItemMeta, String> {
+    blocking(move || {
+        let (pk, sk) = msign::generate()?;
+        app.state::<VaultState>().with(|v| ms_store(v, &pk, Some(&sk), &name))
+    })
+    .await
+}
+
+/// Imports a minisign/Tauri private key (asks for the password via "NEEDS_PASSPHRASE:"),
+/// or else a public key.
+#[tauri::command]
+async fn ms_import(app: tauri::AppHandle, text: Option<String>, path: Option<String>, name: Option<String>, passphrase: Option<String>) -> Result<vault::ItemMeta, String> {
+    let passphrase = passphrase.map(Zeroizing::new);
+    blocking(move || {
+        let data = Zeroizing::new(match (text, path) {
+            (Some(t), _) => t,
+            (None, Some(p)) => fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?,
+            _ => return Err("Nichts zum Importieren".into()),
+        });
+        let name = name.unwrap_or_default();
+        match msign::import_secret(&data, passphrase.as_deref().map(|s| s.as_str())) {
+            Ok(sk) => {
+                let pk = msign::public_of(&sk)?;
+                app.state::<VaultState>().with(|v| ms_store(v, &pk, Some(&sk), &name))
+            }
+            Err(e) if e.starts_with("NEEDS_PASSPHRASE") || e.starts_with("Falsches") || e.starts_with("Nur ") => Err(e),
+            Err(_) => {
+                let pk = msign::import_public(&data)?;
+                app.state::<VaultState>().with(|v| ms_store(v, &pk, None, &name))
+            }
+        }
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+struct MsInfo {
+    keyid: String,
+    secret: bool,
+    public_file: String,
+    public_line: String,
+    tauri_pubkey: String,
+}
+
+#[tauri::command]
+async fn ms_info(id: String, state: tauri::State<'_, VaultState>) -> Result<MsInfo, String> {
+    state.with(|v| {
+        let data = v.get(&id)?;
+        let pk = ms_public(v, &id)?;
+        let keyid = msign::key_id(pk.keynum());
+        let comment = format!("minisign public key {keyid}");
+        Ok(MsInfo {
+            secret: data.get("secret").and_then(|s| s.as_str()).is_some(),
+            public_file: msign::public_box(&pk, &comment)?,
+            public_line: pk.to_base64(),
+            tauri_pubkey: msign::tauri_pubkey(&pk, &comment)?,
+            keyid,
+        })
+    })
+}
+
+#[tauri::command]
+async fn ms_export_secret(app: tauri::AppHandle, id: String, password: String, tauri_format: bool) -> Result<String, String> {
+    let password = Zeroizing::new(password);
+    blocking(move || {
+        let sk = app.state::<VaultState>().with(|v| ms_secret(v, &id))?;
+        msign::export_secret(&sk, &password, tauri_format).map(|s| s.to_string())
+    })
+    .await
+}
+
+/// Signs a file: `.minisig` (minisign) or `.sig` (Tauri updater, base64).
+#[tauri::command]
+async fn ms_sign_file(app: tauri::AppHandle, path: String, id: String, tauri_format: bool) -> Result<String, String> {
+    blocking(move || {
+        let sk = app.state::<VaultState>().with(|v| ms_secret(v, &id))?;
+        let file = PathBuf::from(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let sig = msign::sign(&sk, open_in(&path)?, &format!("timestamp:{now}\tfile:{file}"), tauri_format)?;
+        let out = unique_path(PathBuf::from(format!("{path}.{}", if tauri_format { "sig" } else { "minisig" })));
+        fs::write(&out, sig).map_err(|e| format!("{}: {e}", out.display()))?;
+        Ok(out.display().to_string())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// SSH
+// ---------------------------------------------------------------------------
+
+const SSH: &str = "ssh";
+
+fn ssh_key_of(v: &Vault, id: &str) -> Result<ssh_key::PrivateKey, String> {
+    let data = v.get(id)?;
+    ssh::from_vault(data["private"].as_str().ok_or("Eintrag enthält keinen SSH-Schlüssel")?)
+}
+
+fn ssh_store(v: &mut Vault, key: &ssh_key::PrivateKey, name: &str) -> Result<vault::ItemMeta, String> {
+    let tag = format!("fpr:{}", key.fingerprint(ssh_key::HashAlg::Sha256));
+    if let Some(m) = v.list().iter().find(|m| m.kind == SSH && m.tags.contains(&tag)) {
+        return Err(format!("Dieser Schlüssel liegt schon im Tresor: {}", m.name));
+    }
+    let name = if name.trim().is_empty() { key.comment().to_string() } else { name.trim().to_string() };
+    let name = if name.is_empty() { format!("SSH-Schlüssel {}", &tag[11..19]) } else { name };
+    let private = ssh::to_vault(key)?;
+    v.put(None, SSH, &name, vec![tag], &serde_json::json!({ "private": &*private }))
+}
+
+#[tauri::command]
+async fn ssh_generate(app: tauri::AppHandle, name: String, comment: String, algo: String) -> Result<vault::ItemMeta, String> {
+    blocking(move || {
+        let key = ssh::generate(&algo, &comment)?;
+        app.state::<VaultState>().with(|v| ssh_store(v, &key, &name))
+    })
+    .await
+}
+
+/// Imports an OpenSSH or PuTTY private key. A protected key fails with "NEEDS_PASSPHRASE:..."
+/// until the passphrase is given.
+#[tauri::command]
+async fn ssh_import(app: tauri::AppHandle, text: Option<String>, path: Option<String>, name: Option<String>, passphrase: Option<String>) -> Result<vault::ItemMeta, String> {
+    let passphrase = passphrase.map(Zeroizing::new);
+    blocking(move || {
+        let data = Zeroizing::new(match (text, path) {
+            (Some(t), _) => t,
+            (None, Some(p)) => fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?,
+            _ => return Err("Nichts zum Importieren".into()),
+        });
+        let key = ssh::import(&data, passphrase.as_deref().map(|s| s.as_str()))?;
+        app.state::<VaultState>().with(|v| ssh_store(v, &key, name.as_deref().unwrap_or("")))
+    })
+    .await
+}
+
+#[derive(serde::Serialize)]
+struct SshDetails {
+    #[serde(flatten)]
+    info: ssh::KeyInfo,
+    ca: bool,
+}
+
+#[tauri::command]
+async fn ssh_info(id: String, state: tauri::State<'_, VaultState>) -> Result<SshDetails, String> {
+    state.with(|v| {
+        let ca = v.list().iter().any(|m| m.id == id && m.tags.iter().any(|t| t == "ca"));
+        Ok(SshDetails { info: ssh::info(&ssh_key_of(v, &id)?)?, ca })
+    })
+}
+
+#[tauri::command]
+async fn ssh_export_private(id: String, passphrase: Option<String>, state: tauri::State<'_, VaultState>) -> Result<String, String> {
+    let passphrase = passphrase.map(Zeroizing::new);
+    let key = state.with(|v| ssh_key_of(v, &id))?;
+    // bcrypt-pbkdf takes a moment; keep the vault lock free meanwhile.
+    blocking(move || ssh::export_private(&key, passphrase.as_deref().map(|s| s.as_str())).map(|s| s.to_string())).await
+}
+
+/// Marks a key as certificate authority (only changes how the UI offers it).
+#[tauri::command]
+async fn ssh_set_ca(id: String, ca: bool, state: tauri::State<'_, VaultState>) -> Result<vault::ItemMeta, String> {
+    state.with(|v| {
+        let meta = v.list().iter().find(|m| m.id == id).cloned().ok_or("Eintrag nicht gefunden")?;
+        let mut tags: Vec<String> = meta.tags.into_iter().filter(|t| t != "ca").collect();
+        if ca { tags.push("ca".into()); }
+        let data = v.get(&id)?;
+        v.put(Some(&id), &meta.kind, &meta.name, tags, &data)
+    })
+}
+
+#[tauri::command]
+async fn ssh_sign_cert(
+    app: tauri::AppHandle,
+    ca: String,
+    public_key: String,
+    host: bool,
+    key_id: String,
+    principals: Vec<String>,
+    valid_days: u32,
+) -> Result<String, String> {
+    blocking(move || {
+        let ca_key = app.state::<VaultState>().with(|v| ssh_key_of(v, &ca))?;
+        let principals: Vec<String> = principals.into_iter().map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+        ssh::sign_certificate(&ca_key, &ssh::CertRequest { public_key: &public_key, host, key_id: &key_id, principals: &principals, valid_days })
+    })
+    .await
+}
+
+/// Public key line of a vault SSH key (to sign it with a CA from the list).
+#[tauri::command]
+async fn ssh_public(id: String, state: tauri::State<'_, VaultState>) -> Result<String, String> {
+    state.with(|v| ssh::public_line(&ssh_key_of(v, &id)?))
+}
+
+// ---------------------------------------------------------------------------
+// SSH: open a terminal with `ssh` and a vault key
+// ---------------------------------------------------------------------------
+//
+// ssh can only read keys from files. The key is written to a private folder (local, never
+// roaming), readable only by the user, and deleted when the terminal closes, when the vault
+// locks, and on every start (in case PellKey crashed).
+
+fn ssh_temp_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("PellKey").join("ssh-temp"))
+}
+
+fn clear_ssh_temp() {
+    if let Some(d) = ssh_temp_dir() {
+        if let Ok(entries) = fs::read_dir(&d) {
+            for e in entries.flatten() {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+fn lock_vault(state: &VaultState) -> bool {
+    let was_open = state.vault.lock().unwrap().take().is_some();
+    clear_ssh_temp();
+    was_open
+}
+
+#[cfg(windows)]
+fn ssh_exe() -> Result<PathBuf, String> {
+    let sys = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32\\OpenSSH\\ssh.exe");
+    if sys.is_file() {
+        return Ok(sys);
+    }
+    std::env::var_os("PATH")
+        .and_then(|p| std::env::split_paths(&p).map(|d| d.join("ssh.exe")).find(|c| c.is_file()))
+        .ok_or_else(|| "ssh wurde nicht gefunden. In Windows unter Einstellungen, System, Optionale Features den „OpenSSH-Client“ hinzufügen.".into())
+}
+
+#[tauri::command]
+async fn ssh_connect(app: tauri::AppHandle, id: String, host: String, user: String, port: u16) -> Result<(), String> {
+    #[cfg(not(windows))]
+    { let _ = (app, id, host, user, port); return Err("Nur unter Windows verfügbar.".into()); }
+    #[cfg(windows)]
+    blocking(move || {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // Only plain names reach the command line: no quotes, spaces or shell characters.
+        let host = host.trim().to_string();
+        let user = user.trim().to_string();
+        let ok = |s: &str, extra: &str| !s.is_empty() && s.len() <= 253 && s.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c) || extra.contains(c));
+        if !ok(&host, ":[]%") || host.starts_with('-') {
+            return Err("Ungültiger Server. Erlaubt sind Hostname oder IP-Adresse, z. B. server.example.org.".into());
+        }
+        if !ok(&user, "@\\") || user.starts_with('-') {
+            return Err("Ungültiger Benutzername.".into());
+        }
+        if port == 0 {
+            return Err("Ungültiger Port.".into());
+        }
+        let ssh_path = ssh_exe()?;
+        let key = app.state::<VaultState>().with(|v| ssh_key_of(v, &id))?;
+        let text = ssh::to_vault(&key)?;
+
+        let dir = ssh_temp_dir().ok_or("Kein lokaler App-Ordner gefunden.")?;
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join(uuid::Uuid::new_v4().simple().to_string());
+        fs::write(&file, b"").map_err(|e| e.to_string())?;
+        // ssh refuses keys that others can read: only this user, no inherited rights.
+        let me = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
+        let acl = std::process::Command::new("icacls")
+            .arg(&file).args(["/inheritance:r", "/grant:r", &format!("{me}:F")])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("icacls: {e}"))?;
+        if !acl.status.success() {
+            let _ = fs::remove_file(&file);
+            return Err(format!("Zugriffsrechte ließen sich nicht setzen: {}", String::from_utf8_lossy(&acl.stdout).trim()));
+        }
+        if let Err(e) = fs::write(&file, text.as_bytes()) {
+            let _ = fs::remove_file(&file);
+            return Err(e.to_string());
+        }
+
+        let target = format!("{user}@{host}");
+        let line = format!(
+            "/S /C \"title SSH {target} & \"{ssh}\" -i \"{key}\" -o IdentitiesOnly=yes -p {port} -l \"{user}\" {host} || (echo. & echo Die Verbindung wurde mit einem Fehler beendet. & pause)\"",
+            ssh = ssh_path.display(),
+            key = file.display(),
+        );
+        let child = std::process::Command::new("cmd.exe").raw_arg(line).creation_flags(CREATE_NEW_CONSOLE).spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => { let _ = fs::remove_file(&file); return Err(format!("Terminal ließ sich nicht öffnen: {e}")); }
+        };
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = fs::remove_file(&file);
+        });
+        Ok(())
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Updates (same flow as GitMark: signed GitHub releases)
+// ---------------------------------------------------------------------------
+
+struct PendingUpdate(Mutex<Option<tauri_plugin_updater::Update>>);
+
+#[tauri::command]
+fn app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle, pending: tauri::State<'_, PendingUpdate>) -> Result<serde_json::Value, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    #[allow(unused_mut)]
+    let mut b = app.updater_builder();
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(u) = std::env::var("PELLKEY_UPDATE_URL") {
+            let url = u.parse().map_err(|e| format!("{e}"))?;
+            b = b.endpoints(vec![url]).map_err(|e| e.to_string())?;
+        }
+        if let Ok(k) = std::env::var("PELLKEY_UPDATE_PUBKEY") {
+            b = b.pubkey(k);
+        }
+    }
+    let up = b.build().map_err(|e| e.to_string())?.check().await.map_err(|e| format!("Updateprüfung fehlgeschlagen: {e}"))?;
+    let Some(u) = up else { return Ok(serde_json::Value::Null) };
+    let info = serde_json::json!({
+        "version": u.version, "current": u.current_version,
+        "notes": u.body, "date": u.date.map(|d| d.to_string()),
+    });
+    *pending.0.lock().unwrap() = Some(u);
+    Ok(info)
+}
+
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle, pending: tauri::State<'_, PendingUpdate>) -> Result<(), String> {
+    let u = pending.0.lock().unwrap().take().ok_or("Kein Update vorgemerkt")?;
+    let a = app.clone();
+    let mut got = 0usize;
+    // download() checks the signature against the compiled-in public key.
+    let bytes = u
+        .download(move |n, total| { got += n; let _ = a.emit("update-progress", (got, total)); }, || {})
+        .await
+        .map_err(|e| format!("Update verworfen: {e}"))?;
+    lock_vault(&app.state::<VaultState>());
+    u.install(bytes).map_err(|e| format!("Installation fehlgeschlagen: {e}"))?;
+    app.restart();
+}
+
+// ---------------------------------------------------------------------------
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(VaultState {
+            vault: Mutex::new(None),
+            started: Instant::now(),
+            last_use: AtomicU64::new(0),
+            autolock: AtomicU64::new(5 * 60),
+        })
+        .manage(PendingUpdate(Default::default()))
+        .invoke_handler(tauri::generate_handler![
+            get_settings,
+            set_settings,
+            vault_probe,
+            vault_status,
+            vault_create,
+            vault_unlock,
+            vault_recover,
+            vault_change_password,
+            vault_new_recovery_code,
+            vault_lock,
+            vault_touch,
+            items_list,
+            item_get,
+            item_put,
+            item_delete,
+            folder_create,
+            folder_rename,
+            folder_delete,
+            item_move,
+            pgp_generate,
+            pgp_import,
+            pgp_info,
+            pgp_export_public,
+            pgp_export_secret,
+            pgp_revocation,
+            write_text_file,
+            pgp_encrypt_file,
+            pgp_decrypt_file,
+            pgp_sign_file,
+            pgp_verify_file,
+            pgp_encrypt_text,
+            pgp_sign_text,
+            pgp_read_text,
+            ms_generate,
+            ms_import,
+            ms_info,
+            ms_export_secret,
+            ms_sign_file,
+            ssh_generate,
+            ssh_import,
+            ssh_info,
+            ssh_export_private,
+            ssh_set_ca,
+            ssh_sign_cert,
+            ssh_public,
+            ssh_connect,
+            app_version,
+            check_update,
+            install_update
+        ])
+        .setup(|app| {
+            clear_ssh_temp(); // leftovers from a crash
+            // Auto-lock runs in the backend, so a hung or closed UI cannot keep the vault open.
+            let h = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let st = h.state::<VaultState>();
+                let limit = st.autolock.load(Ordering::Relaxed);
+                let idle = st.started.elapsed().as_secs().saturating_sub(st.last_use.load(Ordering::Relaxed));
+                if limit > 0 && idle >= limit && st.vault.lock().unwrap().is_some() && lock_vault(&st) {
+                    let _ = h.emit("vault-locked", "auto");
+                }
+            });
+
+            #[allow(unused_mut)]
+            let mut b = tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
+                .title("PellKey")
+                .inner_size(1100.0, 740.0)
+                .min_inner_size(720.0, 480.0)
+                .on_navigation(|url| {
+                    matches!(url.host_str(), Some("tauri.localhost") | Some("localhost")) || url.scheme() == "tauri"
+                });
+            #[cfg(debug_assertions)]
+            if let Some(d) = data_dir() {
+                b = b.data_directory(d.join("webview"));
+            }
+            b.build()?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("PellKey konnte nicht gestartet werden")
+        .run(|_, e| {
+            if let tauri::RunEvent::Exit = e {
+                clear_ssh_temp();
+            }
+        });
+}

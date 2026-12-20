@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>PellKey</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-screen="start">
+
+  <!-- Every screen before the vault is open shares one split layout. -->
+  <section class="auth" id="auth">
+    <aside class="auth-brand">
+      <div class="brand"><img src="logo.svg" alt="" width="36" height="36"><span>PellKey</span></div>
+      <div class="auth-claim">
+        <h1>Deine Schlüssel. Ein Tresor.</h1>
+        <p>OpenPGP, SSH und Signaturschlüssel, verschlüsselt mit einem Master-Passwort. Der Tresor ist ein Ordner, gern ein Git-Repository.</p>
+      </div>
+      <p class="auth-foot" id="auth-version"></p>
+    </aside>
+
+    <div class="auth-main">
+      <!-- Choose a vault -->
+      <div class="pane" id="start">
+        <h2>Tresor wählen</h2>
+        <div class="row">
+          <button id="btn-open" class="primary"><i data-icon="folder-open"></i>Tresor öffnen</button>
+          <button id="btn-new"><i data-icon="folder-simple-plus"></i>Neuer Tresor</button>
+        </div>
+        <h3>Zuletzt geöffnet</h3>
+        <ul id="recent" class="recent"></ul>
+        <p id="recent-empty" class="muted">Noch kein Tresor geöffnet.</p>
+      </div>
+
+      <!-- Create -->
+      <form class="pane" id="create" autocomplete="off">
+        <button type="button" class="link back" data-go="start"><i data-icon="arrow-left"></i>Zurück</button>
+        <h2>Neuer Tresor</h2>
+        <p class="path" id="create-path"></p>
+        <div class="field">
+          <label for="create-pw">Master-Passwort</label>
+          <input type="password" id="create-pw" minlength="12" required>
+          <div class="meter"><span id="pw-meter"></span></div>
+          <p class="hint">Mindestens 12 Zeichen. Ein Satz aus mehreren Wörtern ist stark und gut zu merken.</p>
+        </div>
+        <div class="field">
+          <label for="create-pw2">Wiederholen</label>
+          <input type="password" id="create-pw2" required>
+        </div>
+        <button class="primary wide" type="submit" id="create-btn">Tresor anlegen</button>
+      </form>
+
+      <!-- Recovery code, shown once -->
+      <div class="pane" id="recovery">
+        <h2>Wiederherstellungscode</h2>
+        <p>Damit kommst du in den Tresor, wenn du das Master-Passwort vergisst. Schreib ihn auf Papier und bewahre ihn getrennt vom Rechner auf. Er wird nur jetzt angezeigt.</p>
+        <div class="code" id="recovery-code"></div>
+        <label class="check"><input type="checkbox" id="recovery-ok">Ich habe den Code aufgeschrieben.</label>
+        <button class="primary wide" id="recovery-done" disabled>Weiter</button>
+      </div>
+
+      <!-- Unlock -->
+      <form class="pane" id="lock" autocomplete="off">
+        <h2>Tresor entsperren</h2>
+        <p class="path" id="lock-path"></p>
+        <div class="field">
+          <label for="unlock-pw">Master-Passwort</label>
+          <input type="password" id="unlock-pw" required>
+        </div>
+        <button class="primary wide" type="submit" id="unlock-btn"><i data-icon="lock-simple-open"></i>Entsperren</button>
+        <div class="row between">
+          <button type="button" class="link" data-go="start">Anderer Tresor</button>
+          <button type="button" class="link" id="btn-forgot">Passwort vergessen?</button>
+        </div>
+      </form>
+
+      <!-- Recover -->
+      <form class="pane" id="recover" autocomplete="off">
+        <button type="button" class="link back" data-go="lock"><i data-icon="arrow-left"></i>Zurück</button>
+        <h2>Mit Wiederherstellungscode öffnen</h2>
+        <div class="field">
+          <label for="recover-code">Wiederherstellungscode</label>
+          <input type="text" id="recover-code" class="mono" spellcheck="false" required>
+        </div>
+        <div class="field">
+          <label for="recover-pw">Neues Master-Passwort</label>
+          <input type="password" id="recover-pw" minlength="12" required>
+        </div>
+        <div class="field">
+          <label for="recover-pw2">Wiederholen</label>
+          <input type="password" id="recover-pw2" required>
+        </div>
+        <button class="primary wide" type="submit" id="recover-btn">Öffnen und Passwort setzen</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Open vault: sidebar | list | details -->
+  <section id="main">
+    <aside class="side">
+      <div class="side-head">
+        <img src="logo.svg" alt="" width="22" height="22">
+        <span class="vault-name" id="vault-name"></span>
+        <button class="icon" id="btn-lock" title="Sperren (Strg+L)"><i data-icon="lock-key"></i></button>
+      </div>
+
+      <nav class="side-group" id="nav-kinds"></nav>
+
+      <div class="side-label">
+        <span>Ordner</span>
+        <button class="icon sm" id="btn-folder-new" title="Neuer Ordner"><i data-icon="plus"></i></button>
+      </div>
+      <nav class="side-group" id="nav-folders"></nav>
+
+      <div class="side-label"><span>Dateien</span></div>
+      <nav class="side-group" id="nav-files">
+        <button data-file="encrypt"><i data-icon="lock-key"></i>Verschlüsseln</button>
+        <button data-file="decrypt"><i data-icon="lock-simple-open"></i>Entschlüsseln</button>
+        <button data-file="sign"><i data-icon="pen-nib"></i>Signieren</button>
+        <button data-file="verify"><i data-icon="seal-check"></i>Signatur prüfen</button>
+      </nav>
+
+      <div class="side-label"><span>Text und E-Mail</span></div>
+      <nav class="side-group" id="nav-text">
+        <button data-text="encrypt"><i data-icon="lock-key"></i>Text verschlüsseln</button>
+        <button data-text="read"><i data-icon="lock-simple-open"></i>Entschlüsseln, prüfen</button>
+        <button data-text="sign"><i data-icon="pen-nib"></i>Text signieren</button>
+      </nav>
+
+      <div class="side-foot">
+        <button id="sb-update" class="update" hidden><i data-icon="arrows-clockwise"></i><span id="sb-update-label">Update</span></button>
+        <button id="btn-settings"><i data-icon="gear-six"></i>Einstellungen</button>
+      </div>
+    </aside>
+
+    <section class="list">
+      <header class="list-head">
+        <h1 id="list-title"></h1>
+        <button class="primary sm" id="btn-add"><i data-icon="plus"></i>Neu</button>
+      </header>
+      <div class="search">
+        <i data-icon="magnifying-glass"></i>
+        <input type="text" id="search" placeholder="Suchen" spellcheck="false" aria-label="Suchen">
+      </div>
+      <ul id="items" class="items"></ul>
+      <div id="items-empty" class="empty"></div>
+    </section>
+
+    <section class="detail" id="detail"></section>
+  </section>
+
+  <div id="drop-hint"><div><i data-icon="file-arrow-down"></i>Datei loslassen zum Verschlüsseln, Entschlüsseln, Signieren oder Prüfen</div></div>
+  <div id="modal-root"></div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script src="icons.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
