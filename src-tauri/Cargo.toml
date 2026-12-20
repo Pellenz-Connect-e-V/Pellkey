@@ -1,6 +1,6 @@
 [package]
 name = "pellkey"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Schlüssel- und Zertifikatsverwaltung mit Master-Passwort"
 license = "MIT"

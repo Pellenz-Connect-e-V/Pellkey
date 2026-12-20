@@ -3,6 +3,15 @@
 Alle wichtigen Änderungen an PellKey. Neue Einträge kommen oben dazu.
 Die Abschnitte heißen „Neu“, „Verbessert“ und „Behoben“.
 
+## [0.1.2] - 2026-12-20
+
+### Neu
+- Nach einem Update zeigt PellKey einmal „Was ist neu“ mit den Änderungen der Version.
+- Einstellungen → Updates: „Was ist neu“ jederzeit aufrufen und den vollständigen Changelog auf GitHub öffnen.
+
+### Verbessert
+- Der Update-Dialog zeigt die Änderungen übersichtlich als Liste statt als Fließtext.
+
 ## [0.1.1] - 2026-12-20
 
 ### Neu
