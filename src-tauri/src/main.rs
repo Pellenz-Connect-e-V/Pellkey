@@ -206,6 +206,11 @@ async fn folder_delete(name: String, state: tauri::State<'_, VaultState>) -> Res
 }
 
 #[tauri::command]
+async fn item_rename(id: String, name: String, state: tauri::State<'_, VaultState>) -> Result<vault::ItemMeta, String> {
+    state.with(|v| v.item_rename(&id, &name))
+}
+
+#[tauri::command]
 async fn item_move(id: String, folder: Option<String>, state: tauri::State<'_, VaultState>) -> Result<vault::ItemMeta, String> {
     state.with(|v| v.item_move(&id, folder.as_deref()))
 }
@@ -522,12 +527,16 @@ async fn ms_generate(app: tauri::AppHandle, name: String) -> Result<vault::ItemM
 async fn ms_import(app: tauri::AppHandle, text: Option<String>, path: Option<String>, name: Option<String>, passphrase: Option<String>) -> Result<vault::ItemMeta, String> {
     let passphrase = passphrase.map(Zeroizing::new);
     blocking(move || {
-        let data = Zeroizing::new(match (text, path) {
+        let data = Zeroizing::new(match (text, &path) {
             (Some(t), _) => t,
             (None, Some(p)) => fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?,
             _ => return Err("Nichts zum Importieren".into()),
         });
-        let name = name.unwrap_or_default();
+        // Without a name, "pellkey.key" becomes "pellkey" instead of "minisign <ID>".
+        let name = match name.filter(|n| !n.trim().is_empty()) {
+            Some(n) => n,
+            None => path.as_deref().map(name_from_file).unwrap_or_default(),
+        };
         match msign::import_secret(&data, passphrase.as_deref().map(|s| s.as_str())) {
             Ok(sk) => {
                 let pk = msign::public_of(&sk)?;
@@ -541,6 +550,17 @@ async fn ms_import(app: tauri::AppHandle, text: Option<String>, path: Option<Str
         }
     })
     .await
+}
+
+/// "...\\pellkey.key.pub" -> "pellkey"
+fn name_from_file(path: &str) -> String {
+    let mut n = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    while let Some(stem) = [".pub", ".key", ".sec", ".minisign", ".txt"].iter().find_map(|ext| {
+        n.len().checked_sub(ext.len()).filter(|&i| n.is_char_boundary(i) && n[i..].eq_ignore_ascii_case(ext)).map(|i| n[..i].to_string())
+    }) {
+        n = stem;
+    }
+    n.trim().to_string()
 }
 
 #[derive(serde::Serialize)]
@@ -892,6 +912,7 @@ fn main() {
             folder_rename,
             folder_delete,
             item_move,
+            item_rename,
             pgp_generate,
             pgp_import,
             pgp_info,
@@ -959,4 +980,15 @@ fn main() {
                 clear_ssh_temp();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn name_from_file() {
+        assert_eq!(super::name_from_file(r"C:\Users\x\.tauri\pellkey.key"), "pellkey");
+        assert_eq!(super::name_from_file(r"C:\keys\PellPad.KEY.pub"), "PellPad");
+        assert_eq!(super::name_from_file("release-2026.minisign.pub"), "release-2026");
+        assert_eq!(super::name_from_file("schlüssel.txt"), "schlüssel");
+    }
 }

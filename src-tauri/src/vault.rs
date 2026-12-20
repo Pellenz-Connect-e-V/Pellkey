@@ -441,6 +441,19 @@ impl Vault {
         self.save_index()
     }
 
+    pub fn item_rename(&mut self, id: &str, name: &str) -> Result<ItemMeta, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 200 {
+            return Err("Der Name muss 1 bis 200 Zeichen lang sein.".into());
+        }
+        let m = self.index.items.iter_mut().find(|m| m.id == id).ok_or("Eintrag nicht gefunden")?;
+        m.name = name.to_string();
+        m.updated = now();
+        let m = m.clone();
+        self.save_index()?;
+        Ok(m)
+    }
+
     pub fn item_move(&mut self, id: &str, folder: Option<&str>) -> Result<ItemMeta, String> {
         if let Some(f) = folder {
             if !self.index.folders.iter().any(|x| x == f) {
@@ -568,6 +581,9 @@ mod tests {
         v.item_move(&a.id, Some("Arbeit")).unwrap();
         assert!(v.item_move(&a.id, Some("Gibtsnicht")).is_err());
         v.folder_rename("Arbeit", "Kunden").unwrap();
+        let renamed = v.item_rename(&a.id, "  Neuer Name ").unwrap();
+        assert_eq!(renamed.name, "Neuer Name");
+        assert!(v.item_rename(&a.id, " ").is_err());
         // Updating an item keeps its folder.
         v.put(Some(&a.id), "pgp", "A2", vec![], &json!({})).unwrap();
         drop(v);

@@ -303,6 +303,21 @@ $('#btn-folder-new').onclick = async () => {
   } catch (err) { toast(errText(err), 'error'); }
 };
 
+// Rename an entry. OpenPGP keys keep their user ID as name: the e-mail matching in
+// "Text und E-Mail" reads the address from it.
+const renameBtn = () => `<button type="button" class="icon sm rename" data-rename title="Umbenennen" aria-label="Umbenennen">${icon('pencil-simple')}</button>`;
+$('#detail').addEventListener('click', async (e) => {
+  if (!e.target.closest('[data-rename]')) return;
+  const item = state.items.find((i) => i.id === state.selected); if (!item) return;
+  const f = await modal({
+    title: 'Umbenennen', ok: 'Umbenennen',
+    body: `<div class="field"><label for="rn">Name</label><input id="rn" name="name" type="text" maxlength="200" required value="${esc(item.name)}"></div>`,
+  });
+  if (!f) return;
+  try { await invoke('item_rename', { id: item.id, name: f.name.value }); await refresh(); toast('Umbenannt.'); }
+  catch (err) { toast(errText(err), 'error'); }
+});
+
 async function renameFolder(old) {
   const f = await modal({
     title: 'Ordner umbenennen', ok: 'Umbenennen',
@@ -510,7 +525,7 @@ const SSH_ALGOS = [['ed25519', 'Ed25519 (empfohlen)'], ['ecdsa', 'ECDSA P-256'],
 
 function sshDetail(item, i) {
   const ca = i.ca;
-  return `<div class="d-head"><span class="big-ico">${icon('terminal-window')}</span><div><h1>${esc(item.name)}</h1>
+  return `<div class="d-head"><span class="big-ico">${icon('terminal-window')}</span><div><h1>${esc(item.name)}${renameBtn()}</h1>
       <div class="sub"><span class="badge accent">Schlüsselpaar</span>${ca ? '<span class="badge ok">Zertifizierungsstelle</span>' : ''}</div></div></div>
     <div class="d-actions">
       <button class="primary sm" data-a="connect">${icon('terminal-window')}Verbinden</button>
@@ -728,7 +743,7 @@ async function issueCert(ca) {
 // ---------------------------------------------------------------------------
 
 function msDetail(item, i) {
-  return `<div class="d-head"><span class="big-ico">${icon('seal-check')}</span><div><h1>${esc(item.name)}</h1>
+  return `<div class="d-head"><span class="big-ico">${icon('seal-check')}</span><div><h1>${esc(item.name)}${renameBtn()}</h1>
       <div class="sub"><span class="badge ${i.secret ? 'accent' : ''}">${i.secret ? 'Schlüsselpaar' : 'Nur öffentlich'}</span></div></div></div>
     <div class="d-actions">
       ${i.secret ? `<button class="primary sm" data-a="sign">${icon('pen-nib')}Datei signieren</button>` : ''}
@@ -745,10 +760,11 @@ function msDetail(item, i) {
     <div class="d-section"><h3>Öffentlicher Schlüssel</h3><div class="keyline">${esc(i.public_line)}</div>
       <p class="hint">Damit prüft jeder deine Signaturen, z. B. mit <code>minisign -Vm datei -P ${esc(i.public_line.slice(0, 8))}…</code></p></div>
     <div class="d-section"><h3>Tauri-Updater</h3>
+      <p class="hint" style="margin-bottom:10px">Derselbe öffentliche Schlüssel wie oben, nur im Format, das Tauri erwartet. Steht dieser Wert in der <code>tauri.conf.json</code> einer App, nimmt sie nur Updates an, die mit diesem Schlüssel signiert sind. So erkennst du auch, zu welcher App der Schlüssel gehört.</p>
       <div class="keyline">${esc(i.tauri_pubkey)}</div>
       <div class="row" style="gap:8px;flex-wrap:wrap"><button class="sm" data-a="copy-tauri">${icon('copy')}Für tauri.conf.json kopieren</button>
         ${i.secret ? `<button class="sm" data-a="sign-tauri">${icon('pen-nib')}Updater-Signatur (.sig) erstellen</button><button class="sm" data-a="export-tauri">${icon('download-simple')}Als Tauri-Schlüsseldatei exportieren</button>` : ''}</div>
-      <p class="hint" style="margin-top:10px">Der Wert gehört in <code>tauri.conf.json</code> unter <code>plugins.updater.pubkey</code>. Mit dem privaten Schlüssel werden die Installer signiert; die App prüft Updates dann gegen diesen Wert.</p>
+      <p class="hint" style="margin-top:10px">Der Wert gehört in <code>tauri.conf.json</code> unter <code>plugins.updater.pubkey</code>. Mit dem privaten Schlüssel werden die Installer signiert.</p>
     </div>
     ${dangerZone()}`;
 }

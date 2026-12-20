@@ -160,6 +160,8 @@ body[data-screen=lock] #lock, body[data-screen=recover] #recover { display: bloc
 .d-head .big-ico { width: 44px; height: 44px; border-radius: var(--r-surface); display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); flex: none; }
 .d-head .big-ico svg.i { width: 22px; height: 22px; }
 .d-head h1 { font-size: 21px; line-height: 1.25; word-break: break-word; }
+.d-head h1 .rename { vertical-align: middle; margin-left: 6px; opacity: .55; }
+.d-head h1 .rename:hover, .d-head h1 .rename:focus-visible { opacity: 1; }
 .d-head .sub { display: flex; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .badge { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: var(--r-row); font-size: 12px; font-weight: 500; background: var(--side); color: var(--text-2); border: 1px solid var(--line); }
 .badge.ok { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
