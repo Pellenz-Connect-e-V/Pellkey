@@ -69,13 +69,15 @@ function toast(msg, kind = '', ms = 3400) {
 
 /** Opens a dialog; resolves with the form on OK, null on cancel. `check(form)` may return an error text. */
 function modal({ title, body = '', ok = 'OK', cancel = 'Abbrechen', danger = false, wide = false, cls = '', sticky = false, onOpen, check }) {
+  modal.cancel?.(); // never leave an older dialog waiting
   return new Promise((resolve) => {
     const root = $('#modal-root');
     root.innerHTML = `<div class="backdrop"><form class="modal ${wide ? 'wide' : ''} ${cls}" autocomplete="off" novalidate><h2>${esc(title)}</h2>${body}
       <div class="actions">${cancel ? `<button type="button" data-x>${esc(cancel)}</button>` : ''}${ok ? `<button class="${danger ? 'danger' : 'primary'}" type="submit">${esc(ok)}</button>` : ''}</div></form></div>`;
     renderIcons(root);
     const form = $('form', root);
-    const close = (v) => { root.innerHTML = ''; document.removeEventListener('keydown', onKey); resolve(v); };
+    const close = (v) => { modal.cancel = null; root.innerHTML = ''; document.removeEventListener('keydown', onKey); resolve(v); };
+    modal.cancel = () => close(null);
     const onKey = (e) => { if (e.key === 'Escape') close(null); };
     document.addEventListener('keydown', onKey);
     form.onsubmit = (e) => {
@@ -118,21 +120,16 @@ function strength(pw) {
   return Math.min(1, (pw.length * Math.log2(pool || 1)) / 90);
 }
 
+/** The backend copies and clears: a page may only touch the clipboard while its window has the focus. */
 async function copyText(text, what = 'Kopiert') {
-  try { await navigator.clipboard.writeText(text); } catch {
-    const ta = document.createElement('textarea');
-    ta.value = text; document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove();
-  }
   const secs = pref('clipboardSeconds');
-  if (secs > 0) {
-    clearTimeout(copyText.timer);
-    copyText.timer = setTimeout(() => navigator.clipboard.writeText('').catch(() => {}), secs * 1000);
-    toast(`${what}. Die Zwischenablage wird in ${secs} s geleert.`);
-  } else toast(what);
+  try { await invoke('clipboard_copy', { text, secs }); } catch (e) { toast(errText(e), 'error', 5000); return; }
+  toast(secs > 0 ? `${what}. Die Zwischenablage wird in ${secs} s geleert.` : what);
 }
 
 async function saveText(defaultPath, text, label) {
-  const p = await T.dialog.save({ defaultPath, filters: [{ name: label, extensions: ['asc'] }, { name: 'Alle Dateien', extensions: ['*'] }] });
+  const ext = defaultPath.match(/\.(asc|pub|key)$/)?.[1];
+  const p = await T.dialog.save({ defaultPath, filters: [...(ext ? [{ name: label, extensions: [ext] }] : []), { name: 'Alle Dateien', extensions: ['*'] }] });
   if (!p) return false;
   await invoke('write_text_file', { path: p, text });
   toast(`Gespeichert: ${baseName(p)}`);
@@ -196,6 +193,39 @@ $('#btn-new').onclick = async () => {
   show('create');
 };
 
+/** An empty folder for a vault that comes from a backup or from Git. */
+async function pickEmptyFolder(title) {
+  const p = await pickFolder(title); if (!p) return null;
+  const kind = await invoke('vault_probe', { path: p });
+  if (kind === 'empty' || kind === 'missing') return p;
+  toast(kind === 'vault' ? 'In diesem Ordner liegt bereits ein Tresor. Wähle einen leeren Ordner.' : 'Der Ordner ist nicht leer. Wähle einen leeren Ordner.', 'error', 5000);
+  return null;
+}
+
+$('#btn-restore').onclick = async () => {
+  try {
+    const file = await T.dialog.open({ title: 'Sicherung wählen', filters: [{ name: 'PellKey-Sicherung', extensions: ['zip'] }, { name: 'Alle Dateien', extensions: ['*'] }] });
+    if (!file) return;
+    const dir = await pickEmptyFolder('Leeren Ordner für den wiederhergestellten Tresor wählen'); if (!dir) return;
+    await invoke('backup_restore', { file, dir });
+    toast('Wiederhergestellt. Es gilt das Master-Passwort vom Zeitpunkt der Sicherung.', '', 7000);
+    await openVault(dir);
+  } catch (e) { toast(errText(e), 'error', 6000); }
+};
+
+const GIT_URL_FIELD = (value = '') => `<div class="field"><label for="g-url">Adresse des Repositorys</label><input id="g-url" name="url" type="text" spellcheck="false" autocomplete="off" required value="${esc(value)}" placeholder="https://github.com/verein/tresor.git">
+  <p class="hint">Git muss installiert und bei diesem Server angemeldet sein. PellKey speichert keine Zugangsdaten.</p></div>`;
+
+$('#btn-clone').onclick = async () => {
+  try {
+    const f = await modal({ title: 'Tresor aus Git holen', ok: 'Weiter', body: GIT_URL_FIELD() }); if (!f) return;
+    const dir = await pickEmptyFolder('Leeren Ordner für den Tresor wählen'); if (!dir) return;
+    toast('Hole Tresor ...');
+    await invoke('git_clone', { url: f.url.value, dir });
+    await openVault(dir);
+  } catch (e) { toast(errText(e), 'error', 6000); }
+};
+
 document.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => show(b.dataset.go); });
 
 // ---------------------------------------------------------------------------
@@ -225,7 +255,9 @@ function showRecoveryCode(code, then) {
   $('#recovery-code').textContent = code;
   $('#recovery-ok').checked = false;
   $('#recovery-done').disabled = true;
-  $('#recovery-done').onclick = () => { $('#recovery-code').textContent = ''; then(); };
+  state.lockedMeanwhile = false;
+  // The code stays readable if the vault locks meanwhile: it is never shown again.
+  $('#recovery-done').onclick = () => { $('#recovery-code').textContent = ''; if (state.lockedMeanwhile) lock('auto'); else then(); };
   show('recovery');
 }
 $('#recovery-ok').onchange = (e) => { $('#recovery-done').disabled = !e.target.checked; };
@@ -249,6 +281,7 @@ $('#recover').onsubmit = (e) => {
   busy($('#recover-btn'), 'Prüfe Code ...', async () => {
     await invoke('vault_recover', { path: state.path, code: $('#recover-code').value, password: pw });
     $('#recover').reset();
+    remember(state.path);
     toast('Neues Master-Passwort gesetzt.');
     await enterVault();
   });
@@ -262,9 +295,37 @@ async function enterVault() {
   $('#vault-name').textContent = baseName(state.path);
   $('#vault-name').title = state.path;
   state.selected = null;
+  $('#btn-sync').hidden = true;
   await refresh();
   show('main');
+  updateSyncButton();
+  offerOrphans();
 }
+
+/** Entries whose file is there but that are missing in the list, e.g. after a cloud folder brought back an old list. */
+async function offerOrphans() {
+  try {
+    const n = await invoke('orphans_count'); if (!n) return;
+    const ok = await modal({
+      title: 'Einträge fehlen in der Liste', ok: 'Wieder aufnehmen', cancel: 'Nicht jetzt',
+      body: `<p>Im Tresor ${n === 1 ? 'liegt ein Eintrag, der' : `liegen ${n} Einträge, die`} in der Liste ${n === 1 ? 'fehlt' : 'fehlen'}. Das passiert, wenn eine ältere PellKey-Version oder ein Cloud-Ordner die Liste überschrieben hat.</p>
+        <p class="hint">Wieder aufgenommene Einträge heißen wie der Schlüssel selbst und stehen in keinem Ordner. Auch gelöschte Einträge können darunter sein, wenn ihre Datei zurückgekommen ist.</p>`,
+    });
+    if (!ok) return;
+    const [added, bad] = await invoke('orphans_adopt');
+    await refresh();
+    toast(`${added === 1 ? '1 Eintrag' : `${added} Einträge`} wieder aufgenommen${bad ? `, ${bad} nicht lesbar` : ''}`, bad ? 'error' : '', 6000);
+  } catch (e) { toast(errText(e), 'error', 5000); }
+}
+
+// Another window, Git or a cloud folder may have changed the vault meanwhile.
+window.addEventListener('focus', async () => {
+  if (document.body.dataset.screen !== 'main' || state.busy || $('#modal-root').children.length) return;
+  try {
+    const idx = await T.core.invoke('items_list');
+    if (JSON.stringify([idx.items, idx.folders]) !== JSON.stringify([state.items, state.folders])) await refresh();
+  } catch { /* the next action reports it */ }
+});
 
 async function refresh() {
   const idx = await invoke('items_list');
@@ -476,6 +537,7 @@ function pgpDetail(item, i) {
       <button class="primary sm" data-a="copy">${icon('copy')}Öffentlichen Schlüssel kopieren</button>
       <button class="sm" data-a="export">${icon('download-simple')}Exportieren</button>
       ${i.secret ? `<button class="sm" data-a="export-secret">${icon('key')}Geheimen Schlüssel exportieren</button>` : ''}
+      ${i.secret && i.status !== 'revoked' && i.status !== 'invalid' ? `<button class="sm" data-a="validity">${icon('arrows-clockwise')}Gültigkeit ändern</button>` : ''}
       ${i.has_revocation ? `<button class="sm" data-a="revocation">${icon('prohibit')}Widerrufszertifikat</button>` : ''}
     </div>
     <dl class="facts">
@@ -506,6 +568,7 @@ function bindDetail(item, info) {
         case 'copy': await copyText(await invoke('pgp_export_public', { id: item.id }), 'Öffentlicher Schlüssel kopiert'); break;
         case 'copy-fpr': await copyText(info.fingerprint.replace(/\s/g, ''), 'Fingerabdruck kopiert'); break;
         case 'export': await saveText(`${safe}_${info.keyid}.asc`, await invoke('pgp_export_public', { id: item.id }), 'Öffentlicher Schlüssel'); break;
+        case 'validity': await changeValidity(item, info); break;
         case 'export-secret': await exportSecret(item, `${safe}_${info.keyid}_geheim.asc`); break;
         case 'revocation': await saveText(`${safe}_${info.keyid}_widerruf.asc`, await invoke('pgp_revocation', { id: item.id }), 'Widerrufszertifikat'); break;
         case 'delete': await deleteItem(item, isSecret(item) ? ' Ohne Sicherung kannst du damit verschlüsselte Dateien danach nicht mehr öffnen.' : ''); break;
@@ -513,6 +576,19 @@ function bindDetail(item, info) {
       }
     } catch (err) { toast(errText(err), 'error', 5000); }
   };
+}
+
+async function changeValidity(item, info) {
+  const f = await modal({
+    title: 'Gültigkeit ändern', ok: 'Ändern',
+    body: `<p>Bisher gültig bis: <b>${info.expires ? fmtDate(info.expires) : 'unbegrenzt'}</b></p>
+      <div class="field"><label for="v-years">Ab heute gültig für</label><select id="v-years" name="years">${YEARS.map(([v, l]) => opt(v, l, pref('pgpYears'))).join('')}</select></div>
+      <p class="hint">Schlüssel und Fingerabdruck bleiben gleich. Gib danach den öffentlichen Schlüssel neu weiter, sonst sehen andere weiter das alte Datum.</p>`,
+  });
+  if (!f) return;
+  await invoke('pgp_set_validity', { id: item.id, years: Number(f.years.value) });
+  await refresh();
+  toast('Gültigkeit geändert. Jetzt den öffentlichen Schlüssel neu verteilen.', '', 6000);
 }
 
 async function deleteItem(item, warning = '') {
@@ -554,6 +630,9 @@ function sshDetail(item, i) {
       <dt>Angelegt</dt><dd>${fmtDate(item.created)}</dd>
       <dt>Ordner</dt><dd>${folderSelect(item)}</dd>
     </dl>
+    <div class="d-section"><h3>Gespeicherte Ziele</h3>
+      ${i.targets.length ? `<div class="targets">${i.targets.map((t, n) => `<div class="target"><span class="fpr">${esc(targetLabel(t))}</span><button class="sm" data-a="target" data-n="${n}">${icon('terminal-window')}Verbinden</button><button class="icon sm" data-a="target-del" data-n="${n}" title="Ziel entfernen" aria-label="Ziel entfernen">${icon('x')}</button></div>`).join('')}</div>`
+    : '<p class="hint">Beim Verbinden lässt sich das Ziel merken. Es liegt verschlüsselt im Tresor.</p>'}</div>
     <div class="d-section"><h3>Öffentlicher Schlüssel</h3><div class="keyline">${esc(i.public)}</div>
       <p class="hint">Für <code>~/.ssh/authorized_keys</code> auf dem Server, oder bei GitHub und GitLab unter SSH-Schlüssel.</p></div>
     <div class="d-section"><h3>Zertifizierungsstelle</h3>
@@ -578,6 +657,8 @@ function bindSshDetail(item, info) {
         case 'export-secret': await exportSshPrivate(item, base); break;
         case 'cert': await issueCert(item); break;
         case 'connect': await sshConnect(item); break;
+        case 'target': await sshOpen(item, info.targets[b.dataset.n]); break;
+        case 'target-del': await invoke('ssh_target_set', { id: item.id, target: info.targets[b.dataset.n], keep: false }); await refresh(); toast('Ziel entfernt'); break;
         case 'delete': await deleteItem(item, ' Server, die nur diesen Schlüssel kennen, kannst du danach nicht mehr erreichen.'); break;
         default:
       }
@@ -586,6 +667,13 @@ function bindSshDetail(item, info) {
   $('[data-a="ca"]', el).onchange = async (e) => {
     try { await invoke('ssh_set_ca', { id: item.id, ca: e.target.checked }); await refresh(); } catch (err) { toast(errText(err), 'error'); }
   };
+}
+
+const targetLabel = (t) => `${t.user}@${t.host}${t.port === 22 ? '' : `, Port ${t.port}`}`;
+
+async function sshOpen(item, t) {
+  await invoke('ssh_connect', { id: item.id, host: t.host, user: t.user, port: t.port });
+  toast(`Terminal geöffnet: ${targetLabel(t)}`);
 }
 
 async function sshConnect(item) {
@@ -597,6 +685,7 @@ async function sshConnect(item) {
         <div class="field"><label for="x-user">Benutzername</label><input id="x-user" name="user" type="text" spellcheck="false" autocomplete="off" required></div>
         <div class="field"><label for="x-port">Port</label><input id="x-port" name="port" type="number" min="1" max="65535" value="22" required></div>
       </div>
+      <label class="check"><input type="checkbox" name="keep" checked><span>Ziel bei diesem Schlüssel merken</span></label>
       <p class="hint">Öffnet ein Terminal mit <code>ssh</code>. Der Schlüssel liegt dafür kurz in einem privaten Ordner und wird gelöscht, sobald du das Terminal schließt oder den Tresor sperrst.</p>`,
     check: (form) => {
       const n = Number(form.port.value);
@@ -605,8 +694,9 @@ async function sshConnect(item) {
     },
   });
   if (!f) return;
-  await invoke('ssh_connect', { id: item.id, host: f.host.value, user: f.user.value, port: Number(f.port.value) });
-  toast(`Terminal geöffnet: ${f.user.value.trim()}@${f.host.value.trim()}`);
+  const t = { user: f.user.value.trim(), host: f.host.value.trim(), port: Number(f.port.value) };
+  await sshOpen(item, t);
+  if (f.keep.checked) { await invoke('ssh_target_set', { id: item.id, target: t, keep: true }); await refresh(); }
 }
 
 async function exportSshPrivate(item, base) {
@@ -628,7 +718,7 @@ async function sshGenerate() {
   const f = await modal({
     title: 'SSH-Schlüssel erzeugen', ok: 'Erzeugen',
     body: `<div class="field"><label for="s-name">Name im Tresor</label><input id="s-name" name="name" type="text" placeholder="z. B. Laptop, GitHub, Server Büro"></div>
-      <div class="field"><label for="s-comment">Kommentar im Schlüssel</label><input id="s-comment" name="comment" type="text" spellcheck="false" placeholder="z. B. jonas@laptop">
+      <div class="field"><label for="s-comment">Kommentar im Schlüssel</label><input id="s-comment" name="comment" type="text" spellcheck="false" placeholder="z. B. name@laptop">
         <p class="hint">Steht am Ende des öffentlichen Schlüssels und hilft, ihn auf Servern wiederzuerkennen.</p></div>
       <div class="field"><label for="s-algo">Verfahren</label><select id="s-algo" name="algo">${SSH_ALGOS.map(([v, l]) => opt(v, l, pref('sshAlgo'))).join('')}</select></div>
       <label class="check"><input type="checkbox" name="ca"><span>Als Zertifizierungsstelle (CA) verwenden<small>Für eigene SSH-Zertifikate. Lässt sich später in den Details ändern.</small></span></label>`,
@@ -645,6 +735,10 @@ async function sshGenerate() {
     toast('Schlüssel erzeugt');
   } catch (err) { toast(errText(err), 'error', 5000); }
 }
+
+/** A wrong passphrase asks again instead of ending the import. */
+const isWrongPassphrase = (msg, given) => given !== null && /falsche passphrase/i.test(msg);
+const WRONG_PASSPHRASE = '<p class="error-text">Die Passphrase war falsch.</p>';
 
 async function sshImport(prefillPath) {
   let source = prefillPath ? { path: prefillPath } : null;
@@ -679,10 +773,11 @@ async function sshImport(prefillPath) {
       return;
     } catch (err) {
       const msg = errText(err);
-      if (!msg.startsWith('NEEDS_PASSPHRASE:')) { toast(msg, 'error', 6000); return; }
+      const wrong = isWrongPassphrase(msg, passphrase);
+      if (!msg.startsWith('NEEDS_PASSPHRASE:') && !wrong) { toast(msg, 'error', 6000); return; }
       const p = await modal({
         title: 'Passphrase eingeben', ok: 'Entsperren',
-        body: `<p>Dieser SSH-Schlüssel ist mit einer Passphrase geschützt. PellKey entfernt sie beim Import, der Tresor schützt den Schlüssel danach.</p>
+        body: `${wrong ? WRONG_PASSPHRASE : ''}<p>Dieser SSH-Schlüssel ist mit einer Passphrase geschützt. PellKey entfernt sie beim Import, der Tresor schützt den Schlüssel danach.</p>
           <div class="field"><label for="pp">Passphrase</label><input id="pp" name="pp" type="password" required></div>`,
       });
       if (!p) return;
@@ -709,7 +804,7 @@ async function issueCert(ca) {
         <div class="field"><label for="c-id">Kennung (Key-ID)</label><input id="c-id" name="keyid" type="text" spellcheck="false"><p class="hint">Steht im Server-Log, z. B. der Name der Person.</p></div>
         <div class="field"><label for="c-days">Gültigkeit</label><select id="c-days" name="days">${CERT_DAYS.map(([v, l]) => opt(v, l, 30)).join('')}</select></div>
       </div>
-      <div class="field"><label for="c-princ" id="c-princ-label">Erlaubte Benutzernamen</label><input id="c-princ" name="principals" type="text" spellcheck="false" placeholder="z. B. jonas, deploy">
+      <div class="field"><label for="c-princ" id="c-princ-label">Erlaubte Benutzernamen</label><input id="c-princ" name="principals" type="text" spellcheck="false" placeholder="z. B. anna, deploy">
         <p class="hint" id="c-princ-hint">Mit Komma trennen. Nur unter diesen Namen darf sich der Schlüssel anmelden.</p></div>`,
     onOpen: (form) => {
       const from = $('#c-from', form);
@@ -723,7 +818,7 @@ async function issueCert(ca) {
           const host = form.type.value === 'host';
           $('#c-princ-label', form).textContent = host ? 'Hostnamen' : 'Erlaubte Benutzernamen';
           $('#c-princ-hint', form).textContent = host ? 'Mit Komma trennen, so wie Clients den Server ansprechen, z. B. server.example.org, 10.0.0.5.' : 'Mit Komma trennen. Nur unter diesen Namen darf sich der Schlüssel anmelden.';
-          form.principals.placeholder = host ? 'z. B. server.example.org' : 'z. B. jonas, deploy';
+          form.principals.placeholder = host ? 'z. B. server.example.org' : 'z. B. anna, deploy';
         };
       });
     },
@@ -946,7 +1041,7 @@ async function generateKey() {
         <div class="field"><label for="g-suite">Verfahren</label><select id="g-suite" name="suite">${SUITES.map(([v, l]) => opt(v, l, pref('pgpSuite'))).join('')}</select></div>
         <div class="field"><label for="g-years">Gültigkeit</label><select id="g-years" name="years">${YEARS.map(([v, l]) => opt(v, l, pref('pgpYears'))).join('')}</select></div>
       </div>
-      <p class="hint">Ein Ablaufdatum lässt sich später verlängern. Ein Widerrufszertifikat wird automatisch mit abgelegt.</p>`,
+      <p class="hint">Die Gültigkeit lässt sich später in den Details ändern. Ein Widerrufszertifikat wird automatisch mit abgelegt.</p>`,
     check: (form) => (!form.name.value.trim() && !form.email.value.trim() ? 'Name oder E-Mail-Adresse angeben.' : null),
   });
   if (!f) return;
@@ -980,6 +1075,7 @@ async function importKeys(prefillPath) {
     source = f.path ? { path: f.path } : { text: f.text.value };
   }
   let passphrase = null;
+  let owner = '';
   for (;;) {
     try {
       const metas = await invoke('pgp_import', { ...source, passphrase });
@@ -990,10 +1086,12 @@ async function importKeys(prefillPath) {
       return;
     } catch (err) {
       const msg = errText(err);
-      if (!msg.startsWith('NEEDS_PASSPHRASE:')) { toast(msg, 'error', 5000); return; }
+      const wrong = isWrongPassphrase(msg, passphrase);
+      if (!msg.startsWith('NEEDS_PASSPHRASE:') && !wrong) { toast(msg, 'error', 5000); return; }
+      if (!wrong) owner = msg.slice(17);
       const p = await modal({
         title: 'Passphrase eingeben', ok: 'Entsperren',
-        body: `<p>Der geheime Schlüssel von <b>${esc(msg.slice(17))}</b> ist mit einer Passphrase geschützt. PellKey entfernt sie beim Import, der Tresor schützt den Schlüssel danach.</p>
+        body: `${wrong ? WRONG_PASSPHRASE : ''}<p>Der geheime Schlüssel von <b>${esc(owner)}</b> ist mit einer Passphrase geschützt. PellKey entfernt sie beim Import, der Tresor schützt den Schlüssel danach.</p>
           <div class="field"><label for="pp">Passphrase</label><input id="pp" name="pp" type="password" required></div>`,
       });
       if (!p) return;
@@ -1216,7 +1314,7 @@ async function lock(reason) {
   await invoke('vault_lock').catch(() => {});
   state.items = []; state.folders = []; state.selected = null;
   $('#items').innerHTML = ''; $('#detail').innerHTML = '';
-  $('#modal-root').innerHTML = '';
+  modal.cancel?.();
   $('#lock-path').textContent = state.path;
   show('lock');
   if (reason === 'auto') toast('Automatisch gesperrt');
@@ -1226,7 +1324,10 @@ $('#btn-lock').onclick = () => lock();
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && pref('lockOnMinimize') && document.body.dataset.screen === 'main') lock();
 });
-T.event.listen('vault-locked', (e) => { if (document.body.dataset.screen === 'main') lock(e.payload); });
+T.event.listen('vault-locked', (e) => {
+  if (document.body.dataset.screen === 'recovery') state.lockedMeanwhile = true;
+  else if (document.body.dataset.screen === 'main') lock(e.payload);
+});
 document.addEventListener('keydown', (e) => {
   if (document.body.dataset.screen !== 'main' || !e.ctrlKey) return;
   const k = e.key.toLowerCase();
@@ -1239,7 +1340,7 @@ document.addEventListener('keydown', (e) => {
 let lastTouch = 0;
 for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel']) {
   document.addEventListener(ev, () => {
-    if (document.body.dataset.screen !== 'main' || Date.now() - lastTouch < 20000) return;
+    if (!['main', 'recovery'].includes(document.body.dataset.screen) || state.lockedMeanwhile || Date.now() - lastTouch < 20000) return;
     lastTouch = Date.now(); invoke('vault_touch').catch(() => {});
   }, { passive: true });
 }
@@ -1250,7 +1351,7 @@ for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel']) {
 
 const SETTING_TABS = [
   ['general', 'Allgemein', 'gear-six'], ['security', 'Sicherheit', 'shield-check'], ['look', 'Darstellung', 'sun'],
-  ['pgp', 'OpenPGP', 'certificate'], ['ssh', 'SSH', 'terminal-window'], ['updates', 'Updates', 'arrows-clockwise'],
+  ['pgp', 'OpenPGP', 'certificate'], ['ssh', 'SSH', 'terminal-window'], ['backup', 'Sicherung und Git', 'git-branch'], ['updates', 'Updates', 'arrows-clockwise'],
   ['about', 'Über PellKey', 'info'],
 ];
 
@@ -1267,7 +1368,7 @@ function settingsBody() {
           ${state.path ? `<button type="button" class="sm" data-do="reveal">${icon('folder-open')}Im Explorer zeigen</button>` : ''}</div>
         ${check('openLastVault', 'Beim Start den zuletzt geöffneten Tresor anzeigen', 'Es erscheint direkt das Entsperren, nicht die Tresor-Auswahl.')}
         <h3>Liste „Zuletzt geöffnet“</h3>
-        <div class="setting-row"><p>${(state.settings.recent || []).length} Tresore gemerkt. Die Liste enthält nur Ordnerpfade, keine Inhalte.</p>
+        <div class="setting-row"><p>${(state.settings.recent || []).length === 1 ? '1 Tresor' : `${(state.settings.recent || []).length} Tresore`} gemerkt. Die Liste enthält nur Ordnerpfade, keine Inhalte.</p>
           <button type="button" class="sm" data-do="clear-recent">Liste leeren</button></div>
         <h3>Protokoll</h3>
         <div class="setting-row"><p>PellKey protokolliert Ereignisse und Fehler für die Fehlersuche. Passwörter, Schlüssel und Inhalte stehen nie darin.</p>
@@ -1305,6 +1406,17 @@ function settingsBody() {
         <h3>Neue Schlüssel</h3>
         ${select('sshAlgo', 'Verfahren', SSH_ALGOS, 'Ed25519 ist kurz, schnell und wird von allen aktuellen Servern unterstützt. RSA nur für sehr alte Systeme.')}
       </section>
+      <section data-panel="backup" hidden>
+        <h3>Sicherung</h3>
+        <div class="setting-row"><div><b>Alles in einer Datei</b><p class="hint" id="s-backup-state">${lastBackup()}</p></div>
+          <button type="button" class="sm" data-do="backup">${icon('archive')}Sicherung erstellen</button></div>
+        <p class="hint">Die Datei bleibt verschlüsselt. Zum Öffnen brauchst du das Master-Passwort oder den Wiederherstellungscode, die beim Erstellen galten. Wiederherstellen geht auf dem Startbildschirm in einen leeren Ordner.</p>
+        <h3>Abgleich mit Git</h3>
+        <div class="setting-row"><div><b>Repository</b><p class="path" id="s-git-state">Prüfe ...</p></div>
+          <div class="row" style="gap:8px"><button type="button" class="sm" data-do="git-setup" disabled>Einrichten</button>
+          <button type="button" class="sm" data-do="git-sync" hidden>${icon('git-branch')}Jetzt abgleichen</button></div></div>
+        <p class="hint">Abgeglichen wird nur, wenn du auf „Abgleichen“ klickst. Änderungen von mehreren Rechnern führt PellKey zusammen. Nimm ein privates Repository: Der Inhalt ist verschlüsselt, aber alte Stände bleiben in der Historie und lassen sich mit dem damaligen Master-Passwort öffnen.</p>
+      </section>
       <section data-panel="updates" hidden>
         <h3>Version</h3>
         <div class="setting-row"><div><b id="s-version">PellKey</b><p class="hint" id="s-update-state">${state.settings.lastUpdateCheck ? `Zuletzt gesucht am ${new Date(state.settings.lastUpdateCheck).toLocaleString('de-DE')}` : 'Noch nicht nach Updates gesucht.'}</p></div>
@@ -1323,7 +1435,8 @@ function settingsBody() {
         <div class="row"><button type="button" class="sm" data-do="license">${icon('file-text')}Lizenztext</button>
           <button type="button" class="sm" data-do="source">${icon('arrow-square-out')}Quellcode auf GitHub</button></div>
         <h3>Verwendete Software</h3>
-        <p>Sequoia-PGP (LGPL 2.0 oder neuer), RustCrypto und Tauri (MIT oder Apache 2.0), rust-minisign (MIT), Phosphor Icons (MIT), Schrift Geist (SIL OFL 1.1).</p>
+        <p>Sequoia-PGP (LGPL 2.0 oder neuer), RustCrypto und Tauri (MIT oder Apache 2.0), rust-minisign (MIT), Phosphor Icons (MIT), Schrift Geist (SIL OFL 1.1) und weitere.</p>
+        <button type="button" class="sm" data-do="licenses">${icon('file-text')}Alle Lizenztexte</button>
       </section>
     </div></div>`;
 }
@@ -1335,6 +1448,7 @@ async function openSettings() {
     title: 'Einstellungen', ok: 'Fertig', cancel: null, cls: 'settings-modal', body: settingsBody(),
     onOpen: (form, close) => {
       invoke('app_version').then((v) => { $('#s-version', form).textContent = `PellKey ${v}`; $('#s-about-version', form).textContent = `Version ${v}`; });
+      showGitState(form);
       const tabs = form.querySelectorAll('[data-tab]');
       tabs.forEach((b) => {
         b.onclick = () => {
@@ -1367,6 +1481,10 @@ async function openSettings() {
           case 'changelog': openChangelog(); break;
           case 'license': openLink(`${REPO_URL}/blob/main/LICENSE`); break;
           case 'source': openLink(REPO_URL); break;
+          case 'licenses': close(null); showLicenses(); break;
+          case 'backup': if (await createBackup()) $('#s-backup-state', form).textContent = lastBackup(); break;
+          case 'git-setup': close(null); setupGit(); break;
+          case 'git-sync': close(null); syncVault(); break;
           case 'recovery': close(null); newRecoveryCode(); break;
           case 'check-update': {
             b.disabled = true;
@@ -1382,6 +1500,81 @@ async function openSettings() {
     },
   });
 }
+
+async function showLicenses() {
+  const text = await fetch('licenses.txt').then((r) => r.text()).catch(() => 'Die Lizenztexte konnten nicht geladen werden.');
+  await modal({ title: 'Lizenzen der verwendeten Software', ok: 'Schließen', cancel: null, cls: 'text-modal', body: `<div class="keyline licenses" tabindex="0">${esc(text)}</div>` });
+}
+
+// ---------------------------------------------------------------------------
+// Backup and Git
+// ---------------------------------------------------------------------------
+
+function lastBackup() {
+  const t = (state.settings.backups || {})[state.path];
+  return t ? `Zuletzt am ${new Date(t).toLocaleString('de-DE')}` : 'Von diesem Rechner aus noch keine Sicherung erstellt.';
+}
+
+async function createBackup() {
+  const d = new Date();
+  const day = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  try {
+    const path = await T.dialog.save({ defaultPath: `PellKey-Sicherung ${baseName(state.path)} ${day}.zip`, filters: [{ name: 'PellKey-Sicherung', extensions: ['zip'] }] });
+    if (!path) return false;
+    const n = await invoke('backup_create', { path });
+    state.settings.backups = { ...state.settings.backups, [state.path]: Date.now() };
+    persist();
+    toast(`Gesichert und geprüft: ${n === 1 ? '1 Eintrag' : `${n} Einträge`}`, '', 5000);
+    return true;
+  } catch (e) { toast(errText(e), 'error', 7000); return false; }
+}
+
+const canSync = (st) => Boolean(st?.repo && st.remote);
+
+async function updateSyncButton() {
+  const st = await invoke('git_status').catch(() => null);
+  $('#btn-sync').hidden = !canSync(st);
+}
+
+async function showGitState(form) {
+  const st = await invoke('git_status').catch((e) => ({ error: errText(e) }));
+  const text = $('#s-git-state', form), setup = $('[data-do="git-setup"]', form);
+  text.textContent = st.error || (st.remote ? st.remote : st.nested ? 'Der Tresor liegt in einem anderen Repository. Dafür gibt es keinen Abgleich.' : 'Nicht eingerichtet');
+  setup.textContent = st.remote ? 'Adresse ändern' : 'Einrichten';
+  setup.disabled = Boolean(st.error || st.nested);
+  $('[data-do="git-sync"]', form).hidden = !canSync(st);
+}
+
+async function setupGit() {
+  const st = await invoke('git_status').catch(() => null);
+  const f = await modal({
+    title: 'Abgleich mit Git einrichten', ok: 'Einrichten und abgleichen',
+    body: `${GIT_URL_FIELD(st?.remote || '')}<p>${st?.repo ? 'Das Repository im Tresor-Ordner wird mit dieser Adresse verbunden' : 'PellKey legt im Tresor-Ordner ein Git-Repository an und verbindet es mit dieser Adresse'}. Danach werden die verschlüsselten Dateien hochgeladen.</p>
+      <p class="hint">Lege dafür vorher ein leeres, privates Repository an.</p>`,
+  });
+  if (!f) return;
+  toast('Prüfe Repository ...');
+  try { await invoke('git_setup', { url: f.url.value }); } catch (e) { toast(errText(e), 'error', 7000); return; }
+  await updateSyncButton();
+  await syncVault();
+}
+
+async function syncVault() {
+  const btn = $('#btn-sync'), label = $('#btn-sync-label');
+  if (btn.disabled) return;
+  btn.disabled = true; label.textContent = 'Gleiche ab ...';
+  try {
+    const r = await invoke('git_sync');
+    if (document.body.dataset.screen !== 'main') return; // locked meanwhile
+    await refresh();
+    const notes = [];
+    if (r.copies) notes.push(`${r.copies === 1 ? 'Ein Eintrag wurde' : `${r.copies} Einträge wurden`} auf zwei Rechnern geändert. Die neuere Fassung gilt, die ältere liegt daneben mit dem Zusatz „(andere Fassung)“.`);
+    if (r.header_conflict) notes.push('Das Master-Passwort oder der Wiederherstellungscode wurde auf zwei Rechnern geändert. Es gilt, was auf diesem Rechner gesetzt ist, ab dem nächsten Abgleich auch auf dem anderen.');
+    if (notes.length) await modal({ title: 'Abgeglichen, bitte prüfen', ok: 'Verstanden', cancel: null, body: notes.map((n) => `<p>${n}</p>`).join('') });
+    else toast(r.received ? 'Abgeglichen, Änderungen übernommen' : 'Abgeglichen');
+  } catch (e) { toast(errText(e), 'error', 7000); } finally { btn.disabled = false; label.textContent = 'Abgleichen'; }
+}
+$('#btn-sync').onclick = syncVault;
 
 async function changePassword() {
   const f = await modal({
@@ -1469,13 +1662,16 @@ async function checkForUpdate() {
   try { UPD.info = await invoke('check_update'); } catch { UPD.info = null; return undefined; }
   $('#sb-update').hidden = !UPD.info;
   if (UPD.info) $('#sb-update-label').textContent = `Update ${UPD.info.version}`;
+  state.settings.updateFound = UPD.info?.version || ''; persist();
   return UPD.info;
 }
 
 async function autoCheckUpdate() {
   const s = state.settings;
   if (s.autoUpdate === false) return;
-  if (s.lastUpdateCheck && Date.now() - s.lastUpdateCheck < 864e5) return;
+  // A known, not yet installed update is looked up on every start, so its button comes back.
+  const known = s.updateFound && s.updateFound !== (await invoke('app_version'));
+  if (!known && s.lastUpdateCheck && Date.now() - s.lastUpdateCheck < 864e5) return;
   if ((await checkForUpdate()) === undefined) return;
   s.lastUpdateCheck = Date.now(); persist();
 }

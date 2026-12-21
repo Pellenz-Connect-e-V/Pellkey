@@ -9,6 +9,24 @@ Die Abschnitte heißen „Neu“, „Verbessert“ und „Behoben“.
 - Protokoll für die Fehlersuche: Ereignisse wie Entsperren, Sperren, Updates und SSH-Verbindungen sowie Fehlermeldungen landen in `%LOCALAPPDATA%\PellKey\logs\pellkey.log`. Passwörter, Schlüssel und Inhalte stehen nie darin.
 - Einstellungen → Allgemein: Protokoll im Explorer zeigen.
 - Einstellungen → Über PellKey: Version, Copyright, Lizenz und verwendete Software. Version und Copyright stehen auch auf dem Startbildschirm.
+- **Abgleich mit Git:** Tresor mit einem eigenen Repository verbinden und auf Knopfdruck abgleichen. Änderungen von mehreren Rechnern werden zusammengeführt, bei doppelt geänderten Einträgen bleiben beide Fassungen erhalten. Auf dem Startbildschirm lässt sich ein Tresor aus Git holen.
+- **Sicherung:** Der ganze Tresor in einer verschlüsselten Datei, nach dem Schreiben geprüft. Wiederherstellen geht auf dem Startbildschirm.
+- OpenPGP: Gültigkeit eigener Schlüssel ändern, auch wenn sie schon abgelaufen sind.
+- SSH: Ziele beim Schlüssel merken und mit einem Klick verbinden.
+- Einträge, deren Datei noch da ist, die aber in der Liste fehlen, lassen sich wieder aufnehmen.
+- Einstellungen → Über PellKey: alle Lizenztexte der verwendeten Software.
+
+### Verbessert
+- Nach einer falschen Passphrase fragt der Import noch einmal, statt abzubrechen.
+- Ein gefundenes Update wird nach einem Neustart sofort wieder angezeigt.
+- Ein zweiter Start holt das offene Fenster nach vorne.
+- Kopiertes landet nicht im Zwischenablage-Verlauf von Windows, wenn es automatisch gelöscht werden soll.
+
+### Behoben
+- Einträge konnten aus der Liste verschwinden, wenn derselbe Tresor zweimal offen war oder Git oder ein Cloud-Ordner ihn währenddessen geändert hat.
+- Nach einer automatischen Sperre auf der Seite mit dem Wiederherstellungscode ging es nicht weiter.
+- Die Zwischenablage wurde nicht geleert, wenn ein anderes Fenster vorne war. Fremde Inhalte bleiben jetzt unangetastet.
+- Ein unlesbarer OpenPGP-Eintrag blockierte das Entschlüsseln und Prüfen mit allen anderen Schlüsseln.
 
 ## [0.1.2] - 2026-12-20
 

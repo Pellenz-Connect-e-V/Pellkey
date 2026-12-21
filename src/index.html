@@ -27,6 +27,10 @@
           <button id="btn-open" class="primary"><i data-icon="folder-open"></i>Tresor öffnen</button>
           <button id="btn-new"><i data-icon="folder-simple-plus"></i>Neuer Tresor</button>
         </div>
+        <div class="row start-more">
+          <button type="button" class="link" id="btn-clone">Aus Git holen</button>
+          <button type="button" class="link" id="btn-restore">Aus Sicherung wiederherstellen</button>
+        </div>
         <h3>Zuletzt geöffnet</h3>
         <ul id="recent" class="recent"></ul>
         <p id="recent-empty" class="muted">Noch kein Tresor geöffnet.</p>
@@ -129,6 +133,7 @@
 
       <div class="side-foot">
         <button id="sb-update" class="update" hidden><i data-icon="arrows-clockwise"></i><span id="sb-update-label">Update</span></button>
+        <button id="btn-sync" title="Tresor mit dem Git-Repository abgleichen" hidden><i data-icon="git-branch"></i><span id="btn-sync-label">Abgleichen</span></button>
         <button id="btn-settings"><i data-icon="gear-six"></i>Einstellungen</button>
       </div>
     </aside>

@@ -135,6 +135,33 @@ pub fn export_secret(cert: &Cert, passphrase: &str) -> Result<String, String> {
     armored_tsk(&cert.clone().insert_packets(packets).map_err(e)?.0)
 }
 
+/// Sets a new expiry (years from now, 0 = never) for the key and its subkeys. The key itself and
+/// its fingerprint stay the same; others need the new public key to see the change.
+pub fn set_validity(cert: &Cert, years: u32) -> Result<Cert, String> {
+    let until = (years > 0).then(|| SystemTime::now() + Duration::from_secs(years as u64 * 365 * 24 * 3600));
+    let vc = cert.with_policy(&POLICY, None).map_err(e)?;
+    if matches!(vc.revocation_status(), RevocationStatus::Revoked(_)) {
+        return Err("Der Schlüssel ist widerrufen und lässt sich nicht verlängern.".into());
+    }
+    let missing = |_| "Zum Verlängern wird der geheime Schlüssel gebraucht.".to_string();
+    let mut primary = vc.primary_key().key().clone().parts_into_secret().map_err(missing)?.into_keypair().map_err(e)?;
+    let mut packets: Vec<Packet> = vc.primary_key().set_expiration_time(&mut primary, until).map_err(e)?.into_iter().map(Packet::from).collect();
+    let subkeys: Vec<_> = vc.keys().subkeys().filter(|k| !matches!(k.revocation_status(), RevocationStatus::Revoked(_))).collect();
+    for k in &subkeys {
+        // Without its own date a subkey follows the primary key.
+        if k.key_expiration_time().is_none() { continue; }
+        // An old subkey that was replaced on purpose stays expired.
+        let replaced = k.alive().is_err() && subkeys.iter().any(|o| o.alive().is_ok() && o.key_flags() == k.key_flags());
+        if replaced { continue; }
+        // A signing subkey has to confirm that it belongs to the primary key.
+        let mut own = if k.for_signing() { Some(k.key().clone().parts_into_secret().map_err(missing)?.into_keypair().map_err(e)?) } else { None };
+        let sigs = k.set_expiration_time(&mut primary, own.as_mut().map(|s| s as &mut dyn openpgp::crypto::Signer), until).map_err(e)?;
+        packets.extend(sigs.into_iter().map(Packet::from));
+    }
+    drop(subkeys);
+    Ok(cert.clone().insert_packets(packets).map_err(e)?.0)
+}
+
 /// Adds what `new` knows (secret parts, new signatures, user IDs) to `old`.
 pub fn merge(old: Cert, new: Cert) -> Result<Cert, String> {
     if old.fingerprint() != new.fingerprint() {
@@ -577,5 +604,33 @@ mod tests {
         let r = verify_detached(&b"Inhalt"[..], &sig, &[b.clone()]).unwrap();
         assert!(!r[0].good && r[0].problem.is_some());
         assert!(sign_detached(&b"x"[..], &mut Vec::new(), &a.strip_secret_key_material(), false).is_err());
+    }
+
+    #[test]
+    fn validity_can_be_extended() {
+        for (past, first) in [(400u64, 365u64), (10, 365)] { // expired, and still valid
+            let day = 24 * 3600;
+            let created = SystemTime::now() - Duration::from_secs(past * day);
+            let (cert, _) = CertBuilder::general_purpose(["Anna <anna@example.org>"])
+                .set_creation_time(created).set_validity_period(Duration::from_secs(first * day)).generate().unwrap();
+            assert_eq!(info(&cert).status, if past > first { "expired" } else { "ok" });
+            for years in [5, 0, 1] {
+                let new = set_validity(&cert, years).unwrap();
+                // As stored: merged into the old entry.
+                let new = merge(cert.clone(), new).unwrap();
+                let i = info(&parse_one(&armored_tsk(&new).unwrap()).unwrap());
+                assert_eq!(i.status, "ok");
+                assert_eq!(new.fingerprint(), cert.fingerprint());
+                match i.expires {
+                    None => assert_eq!(years, 0),
+                    Some(t) => assert!(t.abs_diff(secs(SystemTime::now()) + years as u64 * 365 * day) < 120),
+                }
+                let public = parse_one(&armored_public(&new).unwrap()).unwrap();
+                let msg = encrypt_text("Hallo", &[public.clone()], Some(&new)).unwrap();
+                let r = read_text(&msg, &[new]).unwrap();
+                assert!(r.text == "Hallo" && r.signatures[0].good);
+                assert!(set_validity(&public, 1).is_err(), "needs the secret key");
+            }
+        }
     }
 }

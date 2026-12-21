@@ -22,11 +22,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
-const HEADER: &str = "pellkey.json";
+pub const HEADER: &str = "pellkey.json";
 /// Header name from when the app was called KeyMark; renamed on first open.
 const LEGACY_HEADER: &str = "keymark.json";
-const INDEX: &str = "index.enc";
-const ITEMS: &str = "items";
+pub const INDEX: &str = "index.enc";
+pub const ITEMS: &str = "items";
 const MAGIC: &[u8; 4] = b"KMv1";
 const FORMAT: u32 = 1;
 // Internal format identifiers from the KeyMark days. Changing them would lock out
@@ -76,7 +76,7 @@ pub struct ItemMeta {
 }
 
 /// The encrypted index: item metadata plus the user's folders (also empty ones).
-#[derive(Serialize, Deserialize, Default, Clone)]
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Index {
     pub items: Vec<ItemMeta>,
     #[serde(default)]
@@ -87,7 +87,14 @@ pub struct Vault {
     dir: PathBuf,
     key: Key,
     index: Index,
+    /// The index as last read or written, to undo a change that could not be saved.
+    saved: Index,
+    /// The bytes of index.enc behind `saved`, to notice changes from outside.
+    raw: Vec<u8>,
 }
+
+/// Held while PellKey works on a vault, so two PellKey processes cannot overwrite each other.
+pub struct VaultLock(#[allow(dead_code)] fs::File);
 
 /// What a folder holds, for the "open or create" screen.
 #[derive(Serialize, PartialEq, Debug)]
@@ -193,9 +200,14 @@ fn open(key: &Key, ad: &[u8], data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String>
 }
 
 /// Writes via a temp file and rename, so a crash never leaves half a file behind.
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data).map_err(|e| format!("{}: {e}", path.display()))?;
+    let write = || {
+        let mut f = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, data)?;
+        f.sync_all()
+    };
+    write().map_err(|e| format!("{}: {e}", path.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -257,7 +269,7 @@ pub fn probe(dir: &Path) -> Probe {
     }
 }
 
-fn short_id(id: &str) -> &str {
+pub fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
@@ -284,7 +296,7 @@ impl Vault {
         fs::create_dir_all(dir.join(ITEMS)).map_err(|e| e.to_string())?;
         fs::write(dir.join(ITEMS).join(".gitkeep"), b"").map_err(|e| e.to_string())?;
         fs::write(dir.join(".gitattributes"), "*.enc binary\n").map_err(|e| e.to_string())?;
-        let v = Vault { dir: dir.to_path_buf(), key, index: Index::default() };
+        let mut v = Vault { dir: dir.to_path_buf(), key, index: Index::default(), saved: Index::default(), raw: vec![] };
         v.save_index()?;
         v.save_header(&header)?;
         Ok((v, code))
@@ -330,12 +342,29 @@ impl Vault {
 
     fn load(dir: &Path, key: Key) -> Result<Vault, String> {
         let data = fs::read(dir.join(INDEX)).map_err(|e| format!("Index fehlt: {e}"))?;
-        let plain = open(&key, b"index", &data)?;
-        // Early test vaults stored a bare list of items.
-        let index = serde_json::from_slice::<Index>(&plain)
-            .or_else(|_| serde_json::from_slice::<Vec<ItemMeta>>(&plain).map(|items| Index { items, folders: vec![] }))
-            .map_err(|e| format!("Index unlesbar: {e}"))?;
-        Ok(Vault { dir: dir.to_path_buf(), key, index })
+        let index = open_index(&key, &data)?;
+        Ok(Vault { dir: dir.to_path_buf(), key, saved: index.clone(), index, raw: data })
+    }
+
+    /// Locks the vault against other PellKey processes and picks up changes made since the
+    /// last access (another window, Git, a cloud folder). Every access starts here: saving
+    /// an outdated index would drop the entries it does not know.
+    pub fn begin(&mut self) -> Result<VaultLock, String> {
+        let lock = lock_dir(&self.dir)?;
+        self.refresh()?;
+        Ok(lock)
+    }
+
+    /// Reads the index again if the file has changed. An unreadable index is an error, so it
+    /// is never overwritten.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        let data = fs::read(self.dir.join(INDEX)).map_err(|e| format!("Der Tresor ist nicht erreichbar: {e}"))?;
+        if data != self.raw {
+            self.index = open_index(&self.key, &data)?;
+            self.saved = self.index.clone();
+            self.raw = data;
+        }
+        Ok(())
     }
 
     fn save_header(&self, h: &Header) -> Result<(), String> {
@@ -343,9 +372,86 @@ impl Vault {
         write_atomic(&self.dir.join(HEADER), s.as_bytes())
     }
 
-    fn save_index(&self) -> Result<(), String> {
-        let plain = Zeroizing::new(serde_json::to_vec(&self.index).map_err(|e| e.to_string())?);
-        write_atomic(&self.dir.join(INDEX), &seal(&self.key, b"index", &plain)?)
+    /// Saves the index. If that fails, the change is undone in memory too.
+    fn save_index(&mut self) -> Result<(), String> {
+        let write = |v: &Vault| -> Result<Vec<u8>, String> {
+            let plain = Zeroizing::new(serde_json::to_vec(&v.index).map_err(|e| e.to_string())?);
+            let data = seal(&v.key, b"index", &plain)?;
+            write_atomic(&v.dir.join(INDEX), &data)?;
+            Ok(data)
+        };
+        match write(self) {
+            Ok(data) => {
+                self.raw = data;
+                self.saved = self.index.clone();
+                Ok(())
+            }
+            Err(e) => {
+                self.index = self.saved.clone();
+                Err(e)
+            }
+        }
+    }
+
+    // -- For the Git sync: the same files, but from another revision ---------
+
+    pub fn read_index(&self, data: &[u8]) -> Result<Index, String> { open_index(&self.key, data) }
+
+    pub fn read_item(&self, id: &str, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+        open(&self.key, format!("item:{id}").as_bytes(), data)
+    }
+
+    pub fn write_item(&self, id: &str, plain: &[u8]) -> Result<(), String> {
+        let (path, id) = self.item_path(id)?;
+        write_atomic(&path, &seal(&self.key, format!("item:{id}").as_bytes(), plain)?)
+    }
+
+    pub fn replace_index(&mut self, index: Index) -> Result<(), String> {
+        self.index = index;
+        self.save_index()
+    }
+
+    // -- Entries whose file exists but that are missing in the list ----------
+
+    /// IDs of item files the index does not know, e.g. after an older version or a cloud
+    /// folder replaced the index.
+    pub fn orphans(&self) -> Vec<String> {
+        let Ok(rd) = fs::read_dir(self.dir.join(ITEMS)) else { return vec![] };
+        rd.flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                let id = uuid::Uuid::parse_str(n.strip_suffix(".enc")?).ok()?.hyphenated().to_string();
+                (!self.index.items.iter().any(|m| m.id == id)).then_some(id)
+            })
+            .collect()
+    }
+
+    /// Puts orphans back into the list. `describe` tells kind, name and tags from the content.
+    /// Returns how many were added and how many could not be read.
+    pub fn adopt_orphans(&mut self, describe: impl Fn(&serde_json::Value) -> Option<(String, String, Vec<String>)>) -> Result<(usize, usize), String> {
+        let (mut added, mut bad) = (0, 0);
+        for id in self.orphans() {
+            match self.get(&id).ok().and_then(|d| describe(&d)) {
+                Some((kind, name, tags)) => {
+                    let t = now();
+                    self.index.items.push(ItemMeta { id, kind, name, tags, created: t, updated: t, folder: None });
+                    added += 1;
+                }
+                None => bad += 1,
+            }
+        }
+        if added > 0 {
+            self.save_index()?;
+        }
+        Ok((added, bad))
+    }
+
+    /// Changes an item's content and keeps its name, tags and folder.
+    pub fn update_data(&mut self, id: &str, f: impl FnOnce(&mut serde_json::Value)) -> Result<ItemMeta, String> {
+        let m = self.index.items.iter().find(|m| m.id == id).cloned().ok_or("Eintrag nicht gefunden")?;
+        let mut data = self.get(id)?;
+        f(&mut data);
+        self.put(Some(id), &m.kind, &m.name, m.tags, &data)
     }
 
     fn item_path(&self, id: &str) -> Result<(PathBuf, String), String> {
@@ -478,6 +584,33 @@ impl Vault {
     }
 }
 
+fn open_index(key: &Key, data: &[u8]) -> Result<Index, String> {
+    let plain = open(key, b"index", data).map_err(|e| format!("Liste der Einträge: {e}"))?;
+    // Early test vaults stored a bare list of items.
+    serde_json::from_slice::<Index>(&plain)
+        .or_else(|_| serde_json::from_slice::<Vec<ItemMeta>>(&plain).map(|items| Index { items, folders: vec![] }))
+        .map_err(|e| format!("Index unlesbar: {e}"))
+}
+
+/// The lock file lives in the local temp folder, not in the vault: it must not end up in Git
+/// or a cloud folder. Windows releases the lock even if PellKey crashes.
+fn lock_dir(dir: &Path) -> Result<VaultLock, String> {
+    let full = fs::canonicalize(dir).map_err(|e| format!("Der Tresor ist nicht erreichbar: {e}"))?;
+    let hash = full.to_string_lossy().to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+    let locks = std::env::temp_dir().join("pellkey-locks");
+    fs::create_dir_all(&locks).map_err(|e| format!("{}: {e}", locks.display()))?;
+    let path = locks.join(format!("{hash:016x}.lock"));
+    let f = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for _ in 0..200 {
+        match f.try_lock() {
+            Ok(()) => return Ok(VaultLock(f)),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(fs::TryLockError::Error(e)) => return Err(format!("Tresor-Sperre: {e}")),
+        }
+    }
+    Err("Der Tresor wird gerade von einem anderen PellKey-Fenster benutzt. Bitte gleich noch einmal versuchen.".into())
+}
+
 fn folder_name(name: &str) -> Result<String, String> {
     let n = name.trim();
     if n.is_empty() || n.chars().count() > 60 {
@@ -603,6 +736,64 @@ mod tests {
         v.folder_delete("Kunden").unwrap();
         assert_eq!(v.list()[0].folder, None);
         assert!(v.index().folders.is_empty());
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn two_open_vaults_keep_each_others_entries() {
+        let d = tmp();
+        let (mut a, _) = Vault::create(&d, PW).unwrap();
+        let mut b = Vault::unlock(&d, PW).unwrap();
+        { let _l = a.begin().unwrap(); a.put(None, "ssh", "von A", vec![], &json!({})).unwrap(); }
+        { let _l = b.begin().unwrap(); b.put(None, "ssh", "von B", vec![], &json!({})).unwrap(); }
+        { let _l = a.begin().unwrap(); assert_eq!(a.list().len(), 2); }
+        // Many writers at once.
+        let threads: Vec<_> = (0..4).map(|t| {
+            let d = d.clone();
+            std::thread::spawn(move || {
+                let mut v = Vault::unlock(&d, PW).unwrap();
+                for i in 0..5 { let _l = v.begin().unwrap(); v.put(None, "ssh", &format!("{t}-{i}"), vec![], &json!({})).unwrap(); }
+            })
+        }).collect();
+        for t in threads { t.join().unwrap(); }
+        assert_eq!(Vault::unlock(&d, PW).unwrap().list().len(), 22);
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn broken_index_is_never_overwritten() {
+        let d = tmp();
+        let (mut v, _) = Vault::create(&d, PW).unwrap();
+        fs::write(d.join(INDEX), b"halb synchronisiert").unwrap();
+        assert!(v.begin().is_err());
+        assert_eq!(fs::read(d.join(INDEX)).unwrap(), b"halb synchronisiert");
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn failed_save_changes_nothing() {
+        let d = tmp();
+        let (mut v, _) = Vault::create(&d, PW).unwrap();
+        // A folder in place of the temp file makes writing the index fail.
+        fs::create_dir(d.join("index.tmp")).unwrap();
+        assert!(v.folder_create("Arbeit").is_err());
+        assert!(v.index().folders.is_empty());
+        fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn orphans_come_back() {
+        let d = tmp();
+        let (mut v, _) = Vault::create(&d, PW).unwrap();
+        let old = fs::read(d.join(INDEX)).unwrap();
+        v.put(None, "ssh", "A", vec![], &json!({"x": 1})).unwrap();
+        fs::write(d.join(ITEMS).join(format!("{}.enc", uuid::Uuid::new_v4())), b"kaputt").unwrap();
+        fs::write(d.join(INDEX), old).unwrap(); // a cloud folder brings back an old index
+        v.refresh().unwrap();
+        assert_eq!(v.orphans().len(), 2);
+        let r = v.adopt_orphans(|x| x["x"].is_i64().then(|| ("ssh".into(), "Wieder da".into(), vec![]))).unwrap();
+        assert_eq!(r, (1, 1));
+        assert_eq!(Vault::unlock(&d, PW).unwrap().list()[0].name, "Wieder da");
         fs::remove_dir_all(d).ok();
     }
 

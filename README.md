@@ -33,11 +33,12 @@ das Master-Passwort sieht man darin nur, wie viele Einträge es gibt.
 
 **OpenPGP**
 - Schlüssel erzeugen, importieren (auch mit Passphrase) und exportieren, Widerrufszertifikat
+- Gültigkeit eigener Schlüssel verlängern
 - Dateien verschlüsseln, entschlüsseln, signieren und Signaturen prüfen, auch per Drag & Drop
 
 **SSH**
 - Schlüssel erzeugen (Ed25519, ECDSA, RSA), importieren (OpenSSH und PuTTY) und exportieren
-- „Verbinden“: Server, Benutzer und Port eingeben, PellKey öffnet ein Terminal mit `ssh`
+- „Verbinden“: Server, Benutzer und Port eingeben, PellKey öffnet ein Terminal mit `ssh`. Ziele lassen sich beim Schlüssel merken
 - Eigene SSH-Zertifizierungsstelle: Benutzer- und Host-Zertifikate ausstellen
 
 **Text und E-Mail**
@@ -50,6 +51,8 @@ das Master-Passwort sieht man darin nur, wie viele Einträge es gibt.
 
 **Tresor**
 - Master-Passwort und Wiederherstellungscode
+- Sicherung in eine verschlüsselte Datei und Wiederherstellung
+- Abgleich mit einem eigenen Git-Repository auf Knopfdruck, auch von mehreren Rechnern (braucht [Git](https://git-scm.com))
 - Automatische Sperre, Sperren beim Minimieren, Zwischenablage wird nach kurzer Zeit geleert
 - Ordner zum Sortieren, helles und dunkles Design
 - Updates werden signiert ausgeliefert und vor der Installation geprüft
@@ -81,11 +84,13 @@ Neue Versionen findet PellKey selbst. Sie werden nur installiert, wenn ihre Sign
   zufälligen Tresor-Schlüssel. Ein Passwortwechsel schreibt deshalb nur den Kopf neu.
 - **Dateien:** Jeder Eintrag liegt einzeln als XChaCha20-Poly1305-verschlüsselte Datei im Tresor.
   Jede Datei ist an ihren Platz gebunden, vertauschte oder umbenannte Dateien fallen auf.
-- **Im Speicher:** Die Oberfläche sieht nie geheime Schlüssel. Alle Kryptografie läuft im Rust-Teil,
-  Geheimnisse werden nach Gebrauch überschrieben.
+- **Im Speicher:** Alle Kryptografie läuft im Rust-Teil. Geheime Schlüssel erreichen die Oberfläche nur,
+  wenn du sie exportierst oder beim Import einfügst. Geheimnisse werden nach Gebrauch überschrieben.
 - **SSH „Verbinden“:** `ssh` braucht den Schlüssel als Datei. PellKey legt ihn kurz in einem Ordner ab,
   den nur dein Windows-Benutzer lesen kann, und löscht ihn wieder: beim Schließen des Terminals,
   beim Sperren, beim Beenden und beim nächsten Start.
+- **Git:** Hochgeladen werden nur die verschlüsselten Dateien. Nimm trotzdem ein privates Repository: Alte
+  Stände bleiben in der Historie und lassen sich mit dem damaligen Master-Passwort öffnen.
 - **Protokoll:** Für die Fehlersuche schreibt PellKey Ereignisse und Fehlermeldungen nach
   `%LOCALAPPDATA%\PellKey\logs\pellkey.log` (höchstens etwa 2 MB). Argumente wie Passwörter, Schlüssel
   oder Klartext kommen nie hinein. Jede Zeile wird zusätzlich gefiltert: Schlüsselblöcke und lange
@@ -94,6 +99,7 @@ Neue Versionen findet PellKey selbst. Sie werden nur installiert, wenn ihre Sign
 Verwendete Bibliotheken: [Sequoia-PGP](https://sequoia-pgp.org), [RustCrypto](https://github.com/RustCrypto)
 (`ssh-key`, `argon2`, `chacha20poly1305`), [minisign](https://github.com/jedisct1/rust-minisign),
 [Tauri 2](https://tauri.app), Icons von [Phosphor](https://phosphoricons.com).
+Alle Lizenztexte stehen in [src/licenses.txt](src/licenses.txt) und in der App unter Einstellungen → Über PellKey.
 
 ## Tresor-Format
 
@@ -111,19 +117,16 @@ Voraussetzungen: Windows 10 oder 11, [Rust](https://rustup.rs), [Node.js](https:
 npm install
 npm run dev                  # App mit Neuladen starten
 cd src-tauri; cargo test     # Tests für Tresor, OpenPGP, SSH und minisign
+npm run licenses             # Lizenztexte der verwendeten Software neu sammeln
 npm run icons                # icons.js und App-Icons aus icon.svg neu erzeugen
 ```
 
 ```
 src/              Oberfläche (HTML, CSS, JavaScript ohne Framework)
-src-tauri/src/    Rust: vault.rs (Tresor), pgp.rs, ssh.rs, msign.rs, main.rs (Befehle für die Oberfläche)
+src-tauri/src/    Rust: vault.rs (Tresor), git.rs (Abgleich), backup.rs, pgp.rs, ssh.rs, msign.rs, main.rs (Befehle für die Oberfläche)
 scripts/          Hilfsskripte
 docs/             Bilder für diese README
 ```
-
-## Geplant
-
-- Tresor direkt aus PellKey mit einem Git-Repository abgleichen
 
 ## Lizenz
 

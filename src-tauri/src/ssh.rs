@@ -159,12 +159,12 @@ mod tests {
     #[test]
     fn generate_roundtrip_and_info() {
         for algo in ["ed25519", "ecdsa"] {
-            let k = generate(algo, "jonas@laptop").unwrap();
+            let k = generate(algo, "anna@laptop").unwrap();
             let back = from_vault(&to_vault(&k).unwrap()).unwrap();
             assert_eq!(back.fingerprint(HashAlg::Sha256), k.fingerprint(HashAlg::Sha256));
             let i = info(&k).unwrap();
             assert!(i.fingerprint.starts_with("SHA256:"));
-            assert!(i.public.ends_with("jonas@laptop"), "{}", i.public);
+            assert!(i.public.ends_with("anna@laptop"), "{}", i.public);
         }
     }
 
