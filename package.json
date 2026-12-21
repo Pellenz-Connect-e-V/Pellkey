@@ -6,6 +6,7 @@
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
+    "licenses": "node scripts/licenses.mjs",
     "icons": "node build-icons.mjs && tauri icon icon.svg"
   },
   "devDependencies": {
