@@ -40,12 +40,29 @@ if ([version]$Version -lt [version]$conf.version) { throw "Version $Version ist 
 Write-Utf8 $confPath ((Get-Content $confPath -Raw -Encoding utf8) -replace '"version": "[^"]+"', "`"version`": `"$Version`"")
 $cargo = Join-Path $root 'src-tauri\Cargo.toml'
 Write-Utf8 $cargo ((Get-Content $cargo -Raw -Encoding utf8) -replace '(?m)^version = "[^"]+"', "version = `"$Version`"")
+# package.json and the first two entries of package-lock.json (PellKey itself, not its dependencies).
 $pkg = Join-Path $root 'package.json'
 Write-Utf8 $pkg ((Get-Content $pkg -Raw -Encoding utf8) -replace '"version": "[^"]+"', "`"version`": `"$Version`"")
+$lock = Join-Path $root 'package-lock.json'
+Write-Utf8 $lock (([regex]'"version": "[^"]+"').Replace((Get-Content $lock -Raw -Encoding utf8), "`"version`": `"$Version`"", 2))
 
 # 3. Tests first: a broken vault format must never ship.
 Push-Location (Join-Path $root 'src-tauri')
 try { cargo test --quiet; if ($LASTEXITCODE -ne 0) { throw "Tests fehlgeschlagen." } } finally { Pop-Location }
+
+# 3b. The tag must point to exactly what is built here: everything committed and pushed.
+Push-Location $root
+try {
+  node scripts/licenses.mjs
+  if ($LASTEXITCODE -ne 0) { throw "Lizenztexte konnten nicht erzeugt werden." }
+  $dirty = git status --porcelain
+  if ($LASTEXITCODE -ne 0) { throw "git status fehlgeschlagen." }
+  if ($dirty) { throw "Es gibt Änderungen, die nicht committet sind (die Versionsnummern hat das Skript gerade eingetragen):`n$($dirty -join "`n")`nErst als `"Version $Version`" committen und pushen, dann das Skript noch einmal starten." }
+  git fetch --quiet origin main
+  if ($LASTEXITCODE -ne 0) { throw "git fetch fehlgeschlagen." }
+  $commit = git rev-parse HEAD
+  if ($commit -ne (git rev-parse origin/main)) { throw "Der lokale Stand ist nicht der von main auf GitHub. Erst mergen bzw. pushen." }
+} finally { Pop-Location }
 
 # 4. Build and sign. The key password is typed by you and only lives in this process.
 $pw = Read-Host "Passwort für den Update-Schlüssel" -AsSecureString
@@ -82,8 +99,9 @@ Write-Utf8 $latestPath ($latest | ConvertTo-Json -Depth 5)
 # Notes go through a file: PowerShell 5.1 mangles quotes and umlauts in arguments for native programs.
 $notesPath = Join-Path (Split-Path $setup) 'release-notes.md'
 Write-Utf8 $notesPath $Notes
-$ghArgs = @("v$Version", $setup, $latestPath, '--repo', $repo, '--title', "PellKey $Version", '--notes-file', $notesPath)
+$ghArgs = @("v$Version", $setup, $latestPath, '--repo', $repo, '--target', $commit, '--title', "PellKey $Version", '--notes-file', $notesPath)
 if ($Draft) { $ghArgs += '--draft' }
 gh release create @ghArgs
-Write-Host "Veröffentlicht: https://github.com/$repo/releases/tag/v$Version"
-Write-Host "Jetzt die neue Versionsnummer committen und pushen (tauri.conf.json, Cargo.toml, Cargo.lock, package.json)."
+if ($LASTEXITCODE -ne 0) { throw "NICHT veröffentlicht: gh hat einen Fehler gemeldet (siehe oben). Installer und latest.json liegen in $(Split-Path $setup)." }
+if ($Draft) { Write-Host "Entwurf angelegt: https://github.com/$repo/releases" }
+else { Write-Host "Veröffentlicht: https://github.com/$repo/releases/tag/v$Version" }
