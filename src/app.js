@@ -3,10 +3,23 @@
    item metadata and the item it currently shows. */
 
 const T = window.__TAURI__;
-const invoke = T.core.invoke;
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const errText = (e) => (typeof e === 'string' ? e : (e && e.message) || String(e));
+
+/** Writes to PellKey's log (the backend scrubs it again). Never pass passwords, keys or content. */
+const logLine = (level, msg) => { T.core.invoke('log_ui', { level, msg: String(msg) }).catch(() => {}); };
+
+/** Every backend call. A failure is logged with the command name and the error text only:
+ *  the arguments (passwords, keys, plain text) never reach the log. */
+const invoke = (cmd, args) => T.core.invoke(cmd, args).catch((e) => {
+  // NEEDS_PASSPHRASE is a question, not a failure, and names the key's owner.
+  if (!errText(e).startsWith('NEEDS_PASSPHRASE:')) logLine('warn', `${cmd} fehlgeschlagen: ${errText(e)}`);
+  throw e;
+});
+window.addEventListener('error', (e) => { const f = baseNameOf(e.filename); logLine('error', `Oberfläche: ${e.message}${f ? ` (${f}:${e.lineno})` : ''}`); });
+window.addEventListener('unhandledrejection', (e) => logLine('error', `Oberfläche: ${errText(e.reason)}`));
+function baseNameOf(p) { return String(p || '').split(/[\\/]/).pop(); }
 const fmtDate = (s) => (s ? new Date(s * 1000).toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' }) : '');
 const baseName = (p) => String(p).split(/[\\/]/).pop();
 
@@ -1238,6 +1251,7 @@ for (const ev of ['mousemove', 'keydown', 'mousedown', 'wheel']) {
 const SETTING_TABS = [
   ['general', 'Allgemein', 'gear-six'], ['security', 'Sicherheit', 'shield-check'], ['look', 'Darstellung', 'sun'],
   ['pgp', 'OpenPGP', 'certificate'], ['ssh', 'SSH', 'terminal-window'], ['updates', 'Updates', 'arrows-clockwise'],
+  ['about', 'Über PellKey', 'info'],
 ];
 
 function settingsBody() {
@@ -1255,6 +1269,9 @@ function settingsBody() {
         <h3>Liste „Zuletzt geöffnet“</h3>
         <div class="setting-row"><p>${(state.settings.recent || []).length} Tresore gemerkt. Die Liste enthält nur Ordnerpfade, keine Inhalte.</p>
           <button type="button" class="sm" data-do="clear-recent">Liste leeren</button></div>
+        <h3>Protokoll</h3>
+        <div class="setting-row"><p>PellKey protokolliert Ereignisse und Fehler für die Fehlersuche. Passwörter, Schlüssel und Inhalte stehen nie darin.</p>
+          <button type="button" class="sm" data-do="log">${icon('folder-open')}Im Explorer zeigen</button></div>
       </section>
       <section data-panel="security" hidden>
         <h3>Sperren</h3>
@@ -1298,6 +1315,16 @@ function settingsBody() {
           <div class="row" style="gap:8px"><button type="button" class="sm" data-do="whats-new">Was ist neu</button>
           <button type="button" class="sm" data-do="changelog">${icon('arrow-square-out')}Vollständiger Changelog</button></div></div>
       </section>
+      <section data-panel="about" hidden>
+        <div class="about-head"><img src="logo.svg" alt="" width="48" height="48"><div><b>PellKey</b><p id="s-about-version"></p></div></div>
+        <p>Schlüssel- und Zertifikatsverwaltung mit Master-Passwort.</p>
+        <h3>Copyright und Lizenz</h3>
+        <p>${COPYRIGHT}<br>PellKey ist freie Software unter der MIT-Lizenz und wird ohne Gewährleistung bereitgestellt.</p>
+        <div class="row"><button type="button" class="sm" data-do="license">${icon('file-text')}Lizenztext</button>
+          <button type="button" class="sm" data-do="source">${icon('arrow-square-out')}Quellcode auf GitHub</button></div>
+        <h3>Verwendete Software</h3>
+        <p>Sequoia-PGP (LGPL 2.0 oder neuer), RustCrypto und Tauri (MIT oder Apache 2.0), rust-minisign (MIT), Phosphor Icons (MIT), Schrift Geist (SIL OFL 1.1).</p>
+      </section>
     </div></div>`;
 }
 
@@ -1307,7 +1334,7 @@ async function openSettings() {
   await modal({
     title: 'Einstellungen', ok: 'Fertig', cancel: null, cls: 'settings-modal', body: settingsBody(),
     onOpen: (form, close) => {
-      invoke('app_version').then((v) => { $('#s-version', form).textContent = `PellKey ${v}`; });
+      invoke('app_version').then((v) => { $('#s-version', form).textContent = `PellKey ${v}`; $('#s-about-version', form).textContent = `Version ${v}`; });
       const tabs = form.querySelectorAll('[data-tab]');
       tabs.forEach((b) => {
         b.onclick = () => {
@@ -1330,8 +1357,16 @@ async function openSettings() {
             b.closest('.setting-row').querySelector('p').textContent = state.path ? 'Nur der geöffnete Tresor ist noch gemerkt.' : 'Liste geleert.';
             break;
           case 'password': close(null); changePassword(); break;
+          case 'log': {
+            const f = await invoke('log_file');
+            if (f) T.opener.revealItemInDir(f).catch((err) => toast(errText(err), 'error'));
+            else toast('Kein Protokollordner verfügbar.', 'error');
+            break;
+          }
           case 'whats-new': { close(null); const v = await invoke('app_version'); if (!(await showWhatsNew(v))) toast(`Für Version ${v} gibt es keine Notizen.`); break; }
           case 'changelog': openChangelog(); break;
+          case 'license': openLink(`${REPO_URL}/blob/main/LICENSE`); break;
+          case 'source': openLink(REPO_URL); break;
           case 'recovery': close(null); newRecoveryCode(); break;
           case 'check-update': {
             b.disabled = true;
@@ -1377,7 +1412,8 @@ async function newRecoveryCode() {
 // ---------------------------------------------------------------------------
 
 const UPD = { info: null, busy: false };
-const CHANGELOG_URL = 'https://github.com/Pellenz-Connect-e-V/Pellkey/blob/main/CHANGELOG.md';
+const REPO_URL = 'https://github.com/Pellenz-Connect-e-V/Pellkey';
+const COPYRIGHT = '© 2026 Pellenz Connect e.V.';
 
 /** Release notes (a CHANGELOG.md section) as HTML. Everything is escaped first; only "### ",
  *  "- ", **bold** and `code` become markup, so notes can never inject HTML. */
@@ -1416,7 +1452,8 @@ async function showWhatsNew(version) {
   return true;
 }
 
-function openChangelog() { T.opener.openUrl(CHANGELOG_URL).catch((err) => toast(errText(err), 'error')); }
+function openLink(url) { T.opener.openUrl(url).catch((err) => toast(errText(err), 'error')); }
+function openChangelog() { openLink(`${REPO_URL}/blob/main/CHANGELOG.md`); }
 
 /** Once after an update: "Was ist neu". A fresh install (no settings yet) only remembers the version. */
 async function whatsNewAfterUpdate() {
@@ -1469,7 +1506,7 @@ $('#sb-update').onclick = async () => {
   state.settings = await invoke('get_settings');
   applyTheme();
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
-  invoke('app_version').then((v) => { $('#auth-version').textContent = `Version ${v}`; });
+  invoke('app_version').then((v) => { $('#auth-version').textContent = `Version ${v}, ${COPYRIGHT}`; });
   if (state.settings.autoLockMinutes !== undefined) persist(); // hands the auto-lock time to the backend
   renderRecent();
   const last = state.settings.lastVault;

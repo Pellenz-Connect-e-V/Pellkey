@@ -3,6 +3,13 @@
 Alle wichtigen Änderungen an PellKey. Neue Einträge kommen oben dazu.
 Die Abschnitte heißen „Neu“, „Verbessert“ und „Behoben“.
 
+## [Unveröffentlicht]
+
+### Neu
+- Protokoll für die Fehlersuche: Ereignisse wie Entsperren, Sperren, Updates und SSH-Verbindungen sowie Fehlermeldungen landen in `%LOCALAPPDATA%\PellKey\logs\pellkey.log`. Passwörter, Schlüssel und Inhalte stehen nie darin.
+- Einstellungen → Allgemein: Protokoll im Explorer zeigen.
+- Einstellungen → Über PellKey: Version, Copyright, Lizenz und verwendete Software. Version und Copyright stehen auch auf dem Startbildschirm.
+
 ## [0.1.2] - 2026-12-20
 
 ### Neu

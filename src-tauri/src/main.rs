@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod log;
 mod pgp;
 mod msign;
 mod ssh;
@@ -104,6 +105,7 @@ async fn vault_status(state: tauri::State<'_, VaultState>) -> Result<Option<Stri
 async fn vault_create(app: tauri::AppHandle, path: String, password: String) -> Result<String, String> {
     let password = Zeroizing::new(password);
     let (v, code) = blocking(move || Vault::create(&PathBuf::from(path), &password)).await?;
+    log::info(format!("Tresor angelegt: {}", v.dir().display()));
     let st = app.state::<VaultState>();
     *st.vault.lock().unwrap() = Some(v);
     st.touch();
@@ -114,6 +116,7 @@ async fn vault_create(app: tauri::AppHandle, path: String, password: String) -> 
 async fn vault_unlock(app: tauri::AppHandle, path: String, password: String) -> Result<(), String> {
     let password = Zeroizing::new(password);
     let v = blocking(move || Vault::unlock(&PathBuf::from(path), &password)).await?;
+    log::info(format!("Tresor entsperrt: {} ({} Einträge)", v.dir().display(), v.list().len()));
     let st = app.state::<VaultState>();
     *st.vault.lock().unwrap() = Some(v);
     st.touch();
@@ -124,6 +127,7 @@ async fn vault_unlock(app: tauri::AppHandle, path: String, password: String) -> 
 async fn vault_recover(app: tauri::AppHandle, path: String, code: String, password: String) -> Result<(), String> {
     let (code, password) = (Zeroizing::new(code), Zeroizing::new(password));
     let v = blocking(move || Vault::recover(&PathBuf::from(path), &code, &password)).await?;
+    log::warn(format!("Tresor mit Wiederherstellungscode geöffnet, neues Master-Passwort gesetzt: {}", v.dir().display()));
     let st = app.state::<VaultState>();
     *st.vault.lock().unwrap() = Some(v);
     st.touch();
@@ -133,18 +137,24 @@ async fn vault_recover(app: tauri::AppHandle, path: String, code: String, passwo
 #[tauri::command]
 async fn vault_change_password(app: tauri::AppHandle, old: String, new: String) -> Result<(), String> {
     let (old, new) = (Zeroizing::new(old), Zeroizing::new(new));
-    blocking(move || app.state::<VaultState>().with(|v| v.change_password(&old, &new))).await
+    blocking(move || app.state::<VaultState>().with(|v| v.change_password(&old, &new))).await?;
+    log::info("Master-Passwort geändert");
+    Ok(())
 }
 
 #[tauri::command]
 async fn vault_new_recovery_code(app: tauri::AppHandle, password: String) -> Result<String, String> {
     let password = Zeroizing::new(password);
-    blocking(move || app.state::<VaultState>().with(|v| v.new_recovery_code(&password).map(|c| c.to_string()))).await
+    let code = blocking(move || app.state::<VaultState>().with(|v| v.new_recovery_code(&password).map(|c| c.to_string()))).await?;
+    log::info("Neuer Wiederherstellungscode erstellt, der alte gilt nicht mehr");
+    Ok(code)
 }
 
 #[tauri::command]
 async fn vault_lock(state: tauri::State<'_, VaultState>) -> Result<(), String> {
-    lock_vault(&state);
+    if lock_vault(&state) {
+        log::info("Tresor gesperrt");
+    }
     Ok(())
 }
 
@@ -809,7 +819,7 @@ async fn ssh_connect(app: tauri::AppHandle, id: String, host: String, user: Stri
 
         let target = format!("{user}@{host}");
         let line = format!(
-            "/S /C \"title SSH {target} & \"{ssh}\" -i \"{key}\" -o IdentitiesOnly=yes -p {port} -l \"{user}\" {host} || (echo. & echo Die Verbindung wurde mit einem Fehler beendet. & pause)\"",
+            "/S /C \"title SSH {target} & \"{ssh}\" -i \"{key}\" -o IdentitiesOnly=yes -p {port} -l \"{user}\" {host} || (echo. & echo Die Verbindung wurde mit einem Fehler beendet. & pause & exit 1)\"",
             ssh = ssh_path.display(),
             key = file.display(),
         );
@@ -818,9 +828,15 @@ async fn ssh_connect(app: tauri::AppHandle, id: String, host: String, user: Stri
             Ok(c) => c,
             Err(e) => { let _ = fs::remove_file(&file); return Err(format!("Terminal ließ sich nicht öffnen: {e}")); }
         };
+        log::info(format!("SSH-Verbindung geöffnet: {target}, Port {port}"));
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let status = child.wait();
             let _ = fs::remove_file(&file);
+            match status {
+                Ok(s) if s.success() => log::info(format!("SSH-Verbindung beendet: {target}")),
+                Ok(s) => log::warn(format!("SSH-Verbindung mit Fehler beendet: {target}, Code {}", s.code().unwrap_or(-1))),
+                Err(e) => log::warn(format!("SSH-Terminal: {e}")),
+            }
         });
         Ok(())
     })
@@ -846,6 +862,27 @@ fn changelog() -> &'static str {
     CHANGELOG
 }
 
+/// Error messages from the UI. Only `level` and `msg` reach the log, and `msg` is scrubbed.
+/// The UI sends command names and error texts here, never the arguments of a command.
+#[tauri::command]
+fn log_ui(level: String, msg: String) {
+    match level.as_str() {
+        "error" => log::error(msg),
+        "warn" => log::warn(msg),
+        _ => log::info(msg),
+    }
+}
+
+/// Path of the log file, for "Im Explorer zeigen".
+#[tauri::command]
+fn log_file() -> Option<String> {
+    let f = log::file()?;
+    if !f.exists() {
+        log::info("Protokoll angelegt");
+    }
+    Some(f.display().to_string())
+}
+
 #[tauri::command]
 async fn check_update(app: tauri::AppHandle, pending: tauri::State<'_, PendingUpdate>) -> Result<serde_json::Value, String> {
     use tauri_plugin_updater::UpdaterExt;
@@ -862,7 +899,11 @@ async fn check_update(app: tauri::AppHandle, pending: tauri::State<'_, PendingUp
         }
     }
     let up = b.build().map_err(|e| e.to_string())?.check().await.map_err(|e| format!("Updateprüfung fehlgeschlagen: {e}"))?;
-    let Some(u) = up else { return Ok(serde_json::Value::Null) };
+    let Some(u) = up else {
+        log::info("Updateprüfung: PellKey ist aktuell");
+        return Ok(serde_json::Value::Null);
+    };
+    log::info(format!("Update gefunden: {} (installiert: {})", u.version, u.current_version));
     let info = serde_json::json!({
         "version": u.version, "current": u.current_version,
         "notes": u.body, "date": u.date.map(|d| d.to_string()),
@@ -881,6 +922,7 @@ async fn install_update(app: tauri::AppHandle, pending: tauri::State<'_, Pending
         .download(move |n, total| { got += n; let _ = a.emit("update-progress", (got, total)); }, || {})
         .await
         .map_err(|e| format!("Update verworfen: {e}"))?;
+    log::info(format!("Update {} geladen, Signatur gültig, Installation startet", u.version));
     lock_vault(&app.state::<VaultState>());
     u.install(bytes).map_err(|e| format!("Installation fehlgeschlagen: {e}"))?;
     app.restart();
@@ -950,10 +992,18 @@ fn main() {
             ssh_connect,
             app_version,
             changelog,
+            log_ui,
+            log_file,
             check_update,
             install_update
         ])
         .setup(|app| {
+            log::info(format!("PellKey {} gestartet ({})", app.package_info().version, if cfg!(debug_assertions) { "Test-App" } else { "installiert" }));
+            let default_hook = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |p| {
+                log::error(format!("Absturz: {p}"));
+                default_hook(p);
+            }));
             clear_ssh_temp(); // leftovers from a crash
             // Auto-lock runs in the backend, so a hung or closed UI cannot keep the vault open.
             let h = app.handle().clone();
@@ -963,6 +1013,7 @@ fn main() {
                 let limit = st.autolock.load(Ordering::Relaxed);
                 let idle = st.started.elapsed().as_secs().saturating_sub(st.last_use.load(Ordering::Relaxed));
                 if limit > 0 && idle >= limit && st.vault.lock().unwrap().is_some() && lock_vault(&st) {
+                    log::info(format!("Tresor automatisch gesperrt nach {} Minuten ohne Aktivität", limit / 60));
                     let _ = h.emit("vault-locked", "auto");
                 }
             });
@@ -987,6 +1038,7 @@ fn main() {
         .run(|_, e| {
             if let tauri::RunEvent::Exit = e {
                 clear_ssh_temp();
+                log::info("PellKey beendet");
             }
         });
 }

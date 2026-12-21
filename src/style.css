@@ -256,6 +256,9 @@ body.dropping #drop-hint { display: grid; }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
 .setting-row p { margin: 2px 0 0; }
 .setting-row .path { margin-bottom: 0; }
+.about-head { display: flex; align-items: center; gap: 14px; margin: 16px 0 14px; }
+.about-head b { font-size: 18px; }
+.about-head p { margin: 2px 0 0; }
 @media (max-width: 900px) { .settings { grid-template-columns: 1fr; } .settings-nav { flex-direction: row; flex-wrap: wrap; border-right: 0; border-bottom: 1px solid var(--line); } }
 
 /* SSH */

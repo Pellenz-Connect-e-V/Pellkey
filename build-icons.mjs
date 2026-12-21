@@ -1,6 +1,6 @@
 // Generates src/icons.js from Phosphor (regular weight).
 import fs from 'node:fs';
-const names = ['lock-key','lock-simple-open','key','certificate','terminal-window','seal-check','folder-open','folder-simple-plus','plus','gear-six','x','warning','check','arrow-left','shield-check','copy','eye','eye-slash','git-branch','arrows-clockwise','sun','moon','desktop','list-bullets','sign-out','arrow-square-out','pen-nib','magnifying-glass','file-arrow-down','download-simple','upload-simple','trash','pencil-simple','folder-simple','key-return','prohibit','dots-three','user','fingerprint','file-text','caret-down'];
+const names = ['lock-key','lock-simple-open','key','certificate','terminal-window','seal-check','folder-open','folder-simple-plus','plus','gear-six','x','warning','check','arrow-left','shield-check','copy','eye','eye-slash','git-branch','arrows-clockwise','sun','moon','desktop','list-bullets','sign-out','arrow-square-out','pen-nib','magnifying-glass','file-arrow-down','download-simple','upload-simple','trash','pencil-simple','folder-simple','key-return','prohibit','dots-three','user','fingerprint','file-text','caret-down','info'];
 const out = {};
 for (const n of names) {
   const p = `node_modules/@phosphor-icons/core/assets/regular/${n}.svg`;

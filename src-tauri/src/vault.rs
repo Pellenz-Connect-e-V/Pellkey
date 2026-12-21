@@ -257,6 +257,10 @@ pub fn probe(dir: &Path) -> Probe {
     }
 }
 
+fn short_id(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
 impl Vault {
     /// Creates a vault in an empty folder. Returns it unlocked, plus the recovery code
     /// that must be shown to the user exactly once.
@@ -376,6 +380,7 @@ impl Vault {
         };
         let plain = Zeroizing::new(serde_json::to_vec(data).map_err(|e| e.to_string())?);
         write_atomic(&path, &seal(&self.key, format!("item:{id}").as_bytes(), &plain)?)?;
+        let action = if self.index.items.iter().any(|m| m.id == id) { "geändert" } else { "angelegt" };
         let meta = match self.index.items.iter_mut().find(|m| m.id == id) {
             Some(m) => {
                 m.kind = kind.into();
@@ -391,17 +396,21 @@ impl Vault {
             }
         };
         self.save_index()?;
+        // Names are encrypted in the vault, so the log only gets the start of the random ID.
+        crate::log::info(format!("Eintrag {action}: {kind} {}", short_id(&meta.id)));
         Ok(meta)
     }
 
     pub fn delete(&mut self, id: &str) -> Result<(), String> {
         let (path, id) = self.item_path(id)?;
         let before = self.index.items.len();
+        let label = self.index.items.iter().find(|m| m.id == id).map(|m| format!("{} {}", m.kind, short_id(&m.id))).unwrap_or_default();
         self.index.items.retain(|m| m.id != id);
         if self.index.items.len() == before {
             return Err("Eintrag nicht gefunden".into());
         }
         self.save_index()?;
+        crate::log::info(format!("Eintrag gelöscht: {label}"));
         let _ = fs::remove_file(path);
         Ok(())
     }
@@ -451,6 +460,7 @@ impl Vault {
         m.updated = now();
         let m = m.clone();
         self.save_index()?;
+        crate::log::info(format!("Eintrag umbenannt: {} {}", m.kind, short_id(&m.id)));
         Ok(m)
     }
 

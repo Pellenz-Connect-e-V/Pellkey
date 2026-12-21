@@ -86,6 +86,10 @@ Neue Versionen findet PellKey selbst. Sie werden nur installiert, wenn ihre Sign
 - **SSH „Verbinden“:** `ssh` braucht den Schlüssel als Datei. PellKey legt ihn kurz in einem Ordner ab,
   den nur dein Windows-Benutzer lesen kann, und löscht ihn wieder: beim Schließen des Terminals,
   beim Sperren, beim Beenden und beim nächsten Start.
+- **Protokoll:** Für die Fehlersuche schreibt PellKey Ereignisse und Fehlermeldungen nach
+  `%LOCALAPPDATA%\PellKey\logs\pellkey.log` (höchstens etwa 2 MB). Argumente wie Passwörter, Schlüssel
+  oder Klartext kommen nie hinein. Jede Zeile wird zusätzlich gefiltert: Schlüsselblöcke und lange
+  Base64-Folgen werden entfernt, der Benutzerordner erscheint als `%USERPROFILE%`.
 
 Verwendete Bibliotheken: [Sequoia-PGP](https://sequoia-pgp.org), [RustCrypto](https://github.com/RustCrypto)
 (`ssh-key`, `argon2`, `chacha20poly1305`), [minisign](https://github.com/jedisct1/rust-minisign),
